@@ -65,9 +65,9 @@ def main() -> int:
             f.write(raw)
     print(f"tokens={len(tokens)} control={sum(t == 3 for t in types)} user={sum(t == 4 for t in types)}")
     if args.classes:
-        sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-        from qwen4_lang_policy.ucd import build_cp_class_table  # noqa: PLC0415
-        cls, roots = build_cp_class_table(args.classes[0])
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
+        from gen_lang_policy_tables import profile_classes  # noqa: PLC0415
+        cls, roots = profile_classes(args.classes[0])
         Path(args.classes[1]).write_bytes(bytes(cls))
         print(f"classes profile={args.classes[0]} roots={roots}")
     return 0

@@ -10,6 +10,9 @@ import statistics
 import sys
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from leak_eval import analyze, summarize  # noqa: E402
+
 
 def pct(x: float | None) -> str:
     return "-" if x is None else f"{100 * x:.1f}%"
@@ -20,18 +23,24 @@ def num(x: float | None, nd: int = 1) -> str:
 
 
 def main() -> int:
-    print("| run | setting | arm | responses | with Han/Kana/other | Han chars | Kana chars | other | glued Latin (responses / total) | decode tok/s median | draft acceptance |")
-    print("| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
+    print("| run | setting | arm | responses | with Han/Kana/other | Han chars | Kana chars | other | non-ASCII Latin (resp / chars) | CJK 。、・ (resp / chars) | glued Latin (resp / total) | decode tok/s median | draft acceptance |")
+    print("| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
     ratios = []
     for path in sys.argv[1:]:
         data = json.loads(Path(path).read_text(encoding="utf-8"))
         for name, s in data["settings"].items():
+            # Re-analyze stored texts so older result files get every metric.
+            for r in s["runs"]:
+                for arm in ("off", "on"):
+                    r[arm]["analysis"] = analyze(r[arm]["text"])
             for arm in ("off", "on"):
-                a = s[arm]
+                a = summarize(s["runs"], arm)
                 label = "off" if arm == "off" else data["profile"]
                 print(f"| {Path(path).stem} | {name} | {label} | {a['responses']} | "
                       f"{a['responses_with_cross_script_leak']} ({pct(a['leak_rate'])}) | {a['han_chars']} | "
                       f"{a['kana_chars']} | {a['other_script_chars']} | "
+                      f"{a['responses_with_latin_ext']} / {a['latin_ext_chars']} | "
+                      f"{a['responses_with_cjk_punct']} / {a['cjk_punct_chars']} | "
                       f"{a['responses_with_latin_glued']} / {a['latin_glued_total']} | "
                       f"{num(a['decode_tps_median'])} | {pct(a['draft_acceptance_mean'])} |")
             on, off = s["on"]["decode_tps_median"], s["off"]["decode_tps_median"]

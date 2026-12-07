@@ -21,7 +21,41 @@ from pathlib import Path
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-from qwen4_lang_policy.ucd import PROFILES, build_cp_class_table, load_ucd  # noqa: E402
+from qwen4_lang_policy.ucd import (  # noqa: E402
+    CP_COMB_GENERAL, CP_FORBIDDEN, PROFILES, build_cp_class_table, load_ucd)
+
+# CJK sentence punctuation Korean prose does not use: ideographic comma and
+# full stop, katakana middle dot and their halfwidth forms.
+_CJK_ONLY_PUNCT = (0x3001, 0x3002, 0x30FB, 0xFF61, 0xFF64, 0xFF65)
+# Combining marks ko-strict keeps: emoji joiner, variation selectors, keycap.
+_EMOJI_MARKS = (0x200D, 0xFE0E, 0xFE0F, 0x20E3)
+
+
+def ko_strict_classes() -> tuple[np.ndarray, int]:
+    """`ko` narrowed to Hangul + ASCII + Common (punctuation, digits, symbols,
+    emoji): no Latin beyond ASCII (Vietnamese "đủ", fullwidth Latin), no
+    CJK-only sentence punctuation, no combining marks but emoji sequences."""
+    cls, roots = build_cp_class_table("ko")
+    cls = cls.copy()
+    db = load_ucd()
+    latn = db.script_codes.index("Latn")
+    cps = np.arange(cls.size)
+    cls[(db.script_id == latn) & (cps >= 0x80)] = CP_FORBIDDEN
+    cls[list(_CJK_ONLY_PUNCT)] = CP_FORBIDDEN
+    keep = np.zeros(cls.size, dtype=bool)
+    keep[list(_EMOJI_MARKS)] = True
+    cls[(cls == CP_COMB_GENERAL) & ~keep] = CP_FORBIDDEN
+    return cls, roots
+
+
+# Profiles defined here on top of qwen4_lang_policy.ucd.PROFILES.
+EXTRA_PROFILES = {"ko-strict": ko_strict_classes}
+
+
+def profile_classes(name: str) -> tuple[np.ndarray, int]:
+    if name in EXTRA_PROFILES:
+        return EXTRA_PROFILES[name]()
+    return build_cp_class_table(name)
 
 
 def runs(cls: np.ndarray) -> list[tuple[int, int]]:
@@ -45,8 +79,8 @@ def main() -> int:
     out.append("")
     entries = []
     digest = hashlib.sha256()
-    for name in PROFILES:
-        cls, roots = build_cp_class_table(name)
+    for name in [*PROFILES, *EXTRA_PROFILES]:
+        cls, roots = profile_classes(name)
         digest.update(name.encode() + bytes(cls))
         rs = runs(cls)
         out.append(f"inline constexpr std::uint32_t {ident(name)}Runs[] = {{")

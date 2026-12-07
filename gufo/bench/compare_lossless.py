@@ -27,12 +27,13 @@ def main() -> int:
     ap.add_argument("a")
     ap.add_argument("b")
     ap.add_argument("--setting", default="greedy")
+    ap.add_argument("--arms", default="off,on", help="arms to compare (off, on)")
     args = ap.parse_args()
     ra = {r["prompt_index"]: r for r in json.loads(Path(args.a).read_text())["settings"][args.setting]["runs"]}
     rb = {r["prompt_index"]: r for r in json.loads(Path(args.b).read_text())["settings"][args.setting]["runs"]}
     common = sorted(set(ra) & set(rb))
     summary = {}
-    for arm in ("off", "on"):
+    for arm in args.arms.split(","):
         same = 0
         diffs = []
         for i in common:

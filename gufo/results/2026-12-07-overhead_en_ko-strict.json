@@ -1,0 +1,555 @@
+{
+ "profile": "ko-strict",
+ "max_tokens": 512,
+ "settings": {
+  "greedy": {
+   "temperature": 0.0,
+   "seed": null,
+   "off": {
+    "responses": 12,
+    "responses_with_cross_script_leak": 0,
+    "leak_rate": 0.0,
+    "han_chars": 0,
+    "kana_chars": 0,
+    "other_script_chars": 0,
+    "responses_with_latin_glued": 0,
+    "latin_glued_total": 0,
+    "responses_with_latin_ext": 0,
+    "latin_ext_chars": 0,
+    "responses_with_cjk_punct": 0,
+    "cjk_punct_chars": 0,
+    "completion_tokens": 5014,
+    "decode_tps_median": 111.25131020769793,
+    "decode_tps_mean": 116.71822668339422,
+    "draft_acceptance_mean": 0.6202412995534453
+   },
+   "on": {
+    "responses": 12,
+    "responses_with_cross_script_leak": 0,
+    "leak_rate": 0.0,
+    "han_chars": 0,
+    "kana_chars": 0,
+    "other_script_chars": 0,
+    "responses_with_latin_glued": 0,
+    "latin_glued_total": 0,
+    "responses_with_latin_ext": 0,
+    "latin_ext_chars": 0,
+    "responses_with_cjk_punct": 0,
+    "cjk_punct_chars": 0,
+    "completion_tokens": 5014,
+    "decode_tps_median": 110.52556840498778,
+    "decode_tps_mean": 116.21235795856086,
+    "draft_acceptance_mean": 0.6117947975176062
+   },
+   "identical_pairs": 12,
+   "identical_pair_tps_ratio_median": 0.994983661914698,
+   "identical_pair_tps_ratio_mean": 0.9953081340297224,
+   "runs": [
+    {
+     "prompt_index": 0,
+     "off": {
+      "text": "1. Test and amend your soil with compost or organic matter before planting.\n2. Choose vegetable varieties suited to your climate and available sunlight.\n3. Water deeply and consistently at the base rather than sprinkling overhead.\n4. Apply mulch to retain moisture and suppress weed growth.\n5. Rotate crop families each season to prevent soil-borne diseases.\n6. Space plants properly to ensure adequate air circulation.\n7. Companion plant pest-resistant combinations like marigolds with tomatoes.\n8. Remove spent flowers and damaged leaves promptly to prevent disease spread.\n9. Use organic pest controls such as neem oil or insecticidal soap early.\n10. Avoid walking on garden beds to prevent soil compaction.\n11. Provide trellises or stakes for vining crops to keep fruit off the ground.\n12. Harvest vegetables at peak ripeness to encourage continued production.\n13. Keep tools clean to avoid transmitting pathogens between plants.\n14. Plant cover crops during off-seasons to maintain soil health.\n15. Monitor undersides of leaves regularly for early pest detection.\n16. Ensure containers or beds have proper drainage to prevent root rot.\n17. Feed plants with balanced organic fertilizer during active growing periods.\n18. Save seeds from healthy plants to maintain locally adapted strains.\n19. Interplant fast-growing crops with slow-growing ones for efficient use of space.\n20. Maintain a garden journal to track what worked and what didn't year to year.",
+      "finish_reason": "stop",
+      "wall_s": 3.2699552869999025,
+      "completion_tokens": 315,
+      "decode_tps": 99.96902616818367,
+      "draft_tokens": 290,
+      "draft_accepted": 177,
+      "analysis": {
+       "han": 0,
+       "kana": 0,
+       "other_script": 0,
+       "latin_glued": [],
+       "latin_ext": 0,
+       "cjk_punct": 0,
+       "hangul": 0,
+       "samples": []
+      }
+     },
+     "on": {
+      "text": "1. Test and amend your soil with compost or organic matter before planting.\n2. Choose vegetable varieties suited to your climate and available sunlight.\n3. Water deeply and consistently at the base rather than sprinkling overhead.\n4. Apply mulch to retain moisture and suppress weed growth.\n5. Rotate crop families each season to prevent soil-borne diseases.\n6. Space plants properly to ensure adequate air circulation.\n7. Companion plant pest-resistant combinations like marigolds with tomatoes.\n8. Remove spent flowers and damaged leaves promptly to prevent disease spread.\n9. Use organic pest controls such as neem oil or insecticidal soap early.\n10. Avoid walking on garden beds to prevent soil compaction.\n11. Provide trellises or stakes for vining crops to keep fruit off the ground.\n12. Harvest vegetables at peak ripeness to encourage continued production.\n13. Keep tools clean to avoid transmitting pathogens between plants.\n14. Plant cover crops during off-seasons to maintain soil health.\n15. Monitor undersides of leaves regularly for early pest detection.\n16. Ensure containers or beds have proper drainage to prevent root rot.\n17. Feed plants with balanced organic fertilizer during active growing periods.\n18. Save seeds from healthy plants to maintain locally adapted strains.\n19. Interplant fast-growing crops with slow-growing ones for efficient use of space.\n20. Maintain a garden journal to track what worked and what didn't year to year.",
+      "finish_reason": "stop",
+      "wall_s": 3.2700249439985782,
+      "completion_tokens": 315,
+      "decode_tps": 100.04637359036884,
+      "draft_tokens": 295,
+      "draft_accepted": 177,
+      "analysis": {
+       "han": 0,
+       "kana": 0,
+       "other_script": 0,
+       "latin_glued": [],
+       "latin_ext": 0,
+       "cjk_punct": 0,
+       "hangul": 0,
+       "samples": []
+      }
+     },
+     "identical_text": true
+    },
+    {
+     "prompt_index": 1,
+     "on": {
+      "text": "Here's a robust Python function that parses ISO 8601 date strings without external libraries:\n\n```python\ndef parse_iso8601_date(date_string):\n    \"\"\"\n    Parse an ISO 8601 date string and return a tuple of (year, month, day).\n\n    Supports the following formats:\n        - YYYY-MM-DD (basic calendar date)\n        - YYYYMMDD   (compact basic format)\n        - YYYY-MM-DDTHH:MM:SS... (date portion of a datetime string)\n\n    Parameters:\n        date_string (str): The ISO 8601 formatted date string to parse.\n\n    Returns:\n        tuple: A tuple of three integers (year, month, day).\n\n    Raises:\n        ValueError: If the input string is not a valid ISO 8601 date.\n\n    Examples:\n        >>> parse_iso8601_date(\"2023-10-05\")\n        (2023, 10, 5)\n        >>> parse_iso8601_date(\"20231005\")\n        (2023, 10, 5)\n        >>> parse_iso8601_date(\"2023-10-05T14:30:00Z\")\n        (2023, 10, 5)\n    \"\"\"\n    if not isinstance(date_string, str):\n        raise ValueError(f\"Expected a string, got {type(date_string).__name__}\")\n\n    date_string = date_string.strip()\n\n    if not date_string:\n        raise ValueError(\"Date string is empty.\")\n\n    # Handle datetime strings — extract only the date portion\n    # Split on 'T' or space separator\n    for sep in ('T', 't', ' '):\n        if sep in date_string:\n            date_string = date_string.split(sep)[0]\n            break\n\n    # Try extended format: YYYY-MM-DD\n    if len(date_string) >= 10 and date_string[4] == '-' and date_string[7] == '-':\n        try:\n            year = int(date_string[0:4])\n            month = int(date_string[5:7])\n            day = int(date_string[8:10])\n        except ValueError:\n            raise ValueError(f",
+      "finish_reason": "length",
+      "wall_s": 3.2670108920010534,
+      "completion_tokens": 512,
+      "decode_tps": 162.79405476201043,
+      "draft_tokens": 475,
+      "draft_accepted": 390,
+      "analysis": {
+       "han": 0,
+       "kana": 0,
+       "other_script": 0,
+       "latin_glued": [],
+       "latin_ext": 0,
+       "cjk_punct": 0,
+       "hangul": 0,
+       "samples": []
+      }
+     },
+     "off": {
+      "text": "Here's a robust Python function that parses ISO 8601 date strings without external libraries:\n\n```python\ndef parse_iso8601_date(date_string):\n    \"\"\"\n    Parse an ISO 8601 date string and return a tuple of (year, month, day).\n\n    Supports the following formats:\n        - YYYY-MM-DD (basic calendar date)\n        - YYYYMMDD   (compact basic format)\n        - YYYY-MM-DDTHH:MM:SS... (date portion of a datetime string)\n\n    Parameters:\n        date_string (str): The ISO 8601 formatted date string to parse.\n\n    Returns:\n        tuple: A tuple of three integers (year, month, day).\n\n    Raises:\n        ValueError: If the input string is not a valid ISO 8601 date.\n\n    Examples:\n        >>> parse_iso8601_date(\"2023-10-05\")\n        (2023, 10, 5)\n        >>> parse_iso8601_date(\"20231005\")\n        (2023, 10, 5)\n        >>> parse_iso8601_date(\"2023-10-05T14:30:00Z\")\n        (2023, 10, 5)\n    \"\"\"\n    if not isinstance(date_string, str):\n        raise ValueError(f\"Expected a string, got {type(date_string).__name__}\")\n\n    date_string = date_string.strip()\n\n    if not date_string:\n        raise ValueError(\"Date string is empty.\")\n\n    # Handle datetime strings — extract only the date portion\n    # Split on 'T' or space separator\n    for sep in ('T', 't', ' '):\n        if sep in date_string:\n            date_string = date_string.split(sep)[0]\n            break\n\n    # Try extended format: YYYY-MM-DD\n    if len(date_string) >= 10 and date_string[4] == '-' and date_string[7] == '-':\n        try:\n            year = int(date_string[0:4])\n            month = int(date_string[5:7])\n            day = int(date_string[8:10])\n        except ValueError:\n            raise ValueError(f",
+      "finish_reason": "length",
+      "wall_s": 3.249318606000088,
+      "completion_tokens": 512,
+      "decode_tps": 163.87862223195253,
+      "draft_tokens": 469,
+      "draft_accepted": 389,
+      "analysis": {
+       "han": 0,
+       "kana": 0,
+       "other_script": 0,
+       "latin_glued": [],
+       "latin_ext": 0,
+       "cjk_punct": 0,
+       "hangul": 0,
+       "samples": []
+      }
+     },
+     "identical_text": true
+    },
+    {
+     "prompt_index": 2,
+     "off": {
+      "text": "There is a particular magic that descends when city streets empty after dark. The rush hour roar subsides, neon signs and streetlights paint the sidewalks in shifting color, and the urban landscape transforms into something both familiar and strange. For many people, there is an undeniable allure to walking a city at night—a phenomenon that draws strollers out under circumstances ranging from insomnia to simple wanderlust.\n\nOne reason for this attraction is the rare sense of ownership it creates. During daylight hours, cities belong to everyone: commuters, tourists, delivery trucks, and construction crews all compete for space. At night, however, the sidewalks feel temporarily personal. A lone walker moves through intersections unhurried, notices architectural details hidden by sunlight or crowds, and experiences a quiet intimacy with their surroundings. The city seems to offer itself up, revealing a calmer, more contemplative face.\n\nNighttime walking also provides a psychological release. The repetition of footsteps, the rhythm of movement, and the dim visual input have a meditative quality. Many people report that problems which feel overwhelming during the day shrink to manageable size when addressed mile by mile under a canopy of streetlamps. The darkness dampens the visual noise that can overstimulate during daylight, allowing the mind to drift inward while the body continues forward.\n\nThere is also an aesthetic pleasure unique to the nocturnal city. Shadows soften edges, familiar buildings take on mysterious silhouettes, and unexpected pockets of light—a late-night diner, a couple dancing in a park, a cat on a fire escape—become vivid vignettes. The world feels smaller and more cinematic, as though one is walking through a film set rather than a thoroughfare.\n\nUltimately, the appeal may be as simple as freedom without spectacle. Night walks require no destination, no performance, and no plan. They offer the paradox of solitude within density—a reminder that even in a metropolis of millions, one can find a private, moving silence.",
+      "finish_reason": "stop",
+      "wall_s": 5.272355371000231,
+      "completion_tokens": 395,
+      "decode_tps": 76.59568128033855,
+      "draft_tokens": 361,
+      "draft_accepted": 159,
+      "analysis": {
+       "han": 0,
+       "kana": 0,
+       "other_script": 0,
+       "latin_glued": [],
+       "latin_ext": 0,
+       "cjk_punct": 0,
+       "hangul": 0,
+       "samples": []
+      }
+     },
+     "on": {
+      "text": "There is a particular magic that descends when city streets empty after dark. The rush hour roar subsides, neon signs and streetlights paint the sidewalks in shifting color, and the urban landscape transforms into something both familiar and strange. For many people, there is an undeniable allure to walking a city at night—a phenomenon that draws strollers out under circumstances ranging from insomnia to simple wanderlust.\n\nOne reason for this attraction is the rare sense of ownership it creates. During daylight hours, cities belong to everyone: commuters, tourists, delivery trucks, and construction crews all compete for space. At night, however, the sidewalks feel temporarily personal. A lone walker moves through intersections unhurried, notices architectural details hidden by sunlight or crowds, and experiences a quiet intimacy with their surroundings. The city seems to offer itself up, revealing a calmer, more contemplative face.\n\nNighttime walking also provides a psychological release. The repetition of footsteps, the rhythm of movement, and the dim visual input have a meditative quality. Many people report that problems which feel overwhelming during the day shrink to manageable size when addressed mile by mile under a canopy of streetlamps. The darkness dampens the visual noise that can overstimulate during daylight, allowing the mind to drift inward while the body continues forward.\n\nThere is also an aesthetic pleasure unique to the nocturnal city. Shadows soften edges, familiar buildings take on mysterious silhouettes, and unexpected pockets of light—a late-night diner, a couple dancing in a park, a cat on a fire escape—become vivid vignettes. The world feels smaller and more cinematic, as though one is walking through a film set rather than a thoroughfare.\n\nUltimately, the appeal may be as simple as freedom without spectacle. Night walks require no destination, no performance, and no plan. They offer the paradox of solitude within density—a reminder that even in a metropolis of millions, one can find a private, moving silence.",
+      "finish_reason": "stop",
+      "wall_s": 5.295781741999235,
+      "completion_tokens": 395,
+      "decode_tps": 76.28619650844753,
+      "draft_tokens": 368,
+      "draft_accepted": 158,
+      "analysis": {
+       "han": 0,
+       "kana": 0,
+       "other_script": 0,
+       "latin_glued": [],
+       "latin_ext": 0,
+       "cjk_punct": 0,
+       "hangul": 0,
+       "samples": []
+      }
+     },
+     "identical_text": true
+    },
+    {
+     "prompt_index": 3,
+     "on": {
+      "text": "Here are the eight planets of our solar system, along with a fascinating fact about each:\n\n1.  **Mercury**: It has the most extreme temperature changes of any planet, soaring to 800°F (430°C) during the day and dropping to -290°F (-180°C) at night.\n2.  **Venus**: It spins backward compared to most other planets (retrograde rotation), meaning the sun rises in the west and sets in the east.\n3.  **Earth**: It is the only known planet to harbor life and is the only one with liquid water on its surface.\n4.  **Mars**: It hosts the tallest volcano in the solar system, Olympus Mons, which is nearly three times the height of Mount Everest.\n5.  **Jupiter**: It is so massive that all the other planets in the solar system could fit inside it.\n6.  **Saturn**: Its ring system is incredibly wide but surprisingly thin; if scaled down to the size of a football field, the rings would be less than a yard thick.\n7.  **Uranus**: It rotates on its side, likely due to a collision with an Earth-sized object early in its history, causing it to roll around the sun like a ball.\n8.  **Neptune**: It has the fastest winds in the solar system, reaching speeds of up to 1,200 miles per hour (2,000 km/h).",
+      "finish_reason": "stop",
+      "wall_s": 2.8068599489997723,
+      "completion_tokens": 312,
+      "decode_tps": 115.65925187114833,
+      "draft_tokens": 311,
+      "draft_accepted": 199,
+      "analysis": {
+       "han": 0,
+       "kana": 0,
+       "other_script": 0,
+       "latin_glued": [],
+       "latin_ext": 0,
+       "cjk_punct": 0,
+       "hangul": 0,
+       "samples": []
+      }
+     },
+     "off": {
+      "text": "Here are the eight planets of our solar system, along with a fascinating fact about each:\n\n1.  **Mercury**: It has the most extreme temperature changes of any planet, soaring to 800°F (430°C) during the day and dropping to -290°F (-180°C) at night.\n2.  **Venus**: It spins backward compared to most other planets (retrograde rotation), meaning the sun rises in the west and sets in the east.\n3.  **Earth**: It is the only known planet to harbor life and is the only one with liquid water on its surface.\n4.  **Mars**: It hosts the tallest volcano in the solar system, Olympus Mons, which is nearly three times the height of Mount Everest.\n5.  **Jupiter**: It is so massive that all the other planets in the solar system could fit inside it.\n6.  **Saturn**: Its ring system is incredibly wide but surprisingly thin; if scaled down to the size of a football field, the rings would be less than a yard thick.\n7.  **Uranus**: It rotates on its side, likely due to a collision with an Earth-sized object early in its history, causing it to roll around the sun like a ball.\n8.  **Neptune**: It has the fastest winds in the solar system, reaching speeds of up to 1,200 miles per hour (2,000 km/h).",
+      "finish_reason": "stop",
+      "wall_s": 2.751451434000046,
+      "completion_tokens": 312,
+      "decode_tps": 118.5438676780035,
+      "draft_tokens": 296,
+      "draft_accepted": 200,
+      "analysis": {
+       "han": 0,
+       "kana": 0,
+       "other_script": 0,
+       "latin_glued": [],
+       "latin_ext": 0,
+       "cjk_punct": 0,
+       "hangul": 0,
+       "samples": []
+      }
+     },
+     "identical_text": true
+    },
+    {
+     "prompt_index": 4,
+     "off": {
+      "text": "# Reversing a Singly Linked List in C\n\n## Code Implementation\n\n```c\n#include <stdio.h>\n#include <stdlib.h>\n\n// Definition of the node\nstruct Node {\n    int data;\n    struct Node* next;\n};\n\n// Function to reverse a singly linked list (iterative approach)\nstruct Node* reverseList(struct Node* head) {\n    struct Node* prev = NULL;       // Will become the new tail\n    struct Node* current = head;    // Pointer to traverse the list\n    struct Node* next = NULL;       // Temporary storage for next node\n\n    while (current != NULL) {\n        next = current->next;   // 1. Store the next node before overwriting\n        current->next = prev;   // 2. Reverse the link (point backwards)\n        prev = current;         // 3. Move prev forward\n        current = next;         // 4. Move current forward\n    }\n\n    // 'prev' now points to the new head (old tail)\n    return prev;\n}\n```\n\n## Step-by-Step Visualization\n\nLet's trace through with the list `1 → 2 → 3 → 4 → NULL`:\n\n```\nInitial:     prev=NULL,  current=1→2→3→4→NULL\n\nIteration 1: next=2,  1→NULL,  prev=1,  current=2\n             NULL←1   2→3→4→NULL\n\nIteration 2: next=3,  2→1,     prev=2→1, current=3\n             NULL←1←2  3→4→NULL\n\nIteration 3: next=4,  3→2→1,   prev=3→2→1, current=4\n             NULL←1←2←3  4→NULL\n\nIteration 4: next=NULL, 4→3→2→1, prev=4→3→2→1, current=NULL\n             NULL←1←2←3←4\n\nResult:      return prev → 4→3→2→1→NULL ✓\n```\n\n## Complexity Analysis\n\n| Metric | Complexity | Explanation |\n|--------|------------|-------------|\n| **Time** | **O(n)** | We visit each node exactly once in the `while` loop |\n| **Space**",
+      "finish_reason": "length",
+      "wall_s": 3.2547451190002903,
+      "completion_tokens": 512,
+      "decode_tps": 163.20100378205393,
+      "draft_tokens": 491,
+      "draft_accepted": 391,
+      "analysis": {
+       "han": 0,
+       "kana": 0,
+       "other_script": 0,
+       "latin_glued": [],
+       "latin_ext": 0,
+       "cjk_punct": 0,
+       "hangul": 0,
+       "samples": []
+      }
+     },
+     "on": {
+      "text": "# Reversing a Singly Linked List in C\n\n## Code Implementation\n\n```c\n#include <stdio.h>\n#include <stdlib.h>\n\n// Definition of the node\nstruct Node {\n    int data;\n    struct Node* next;\n};\n\n// Function to reverse a singly linked list (iterative approach)\nstruct Node* reverseList(struct Node* head) {\n    struct Node* prev = NULL;       // Will become the new tail\n    struct Node* current = head;    // Pointer to traverse the list\n    struct Node* next = NULL;       // Temporary storage for next node\n\n    while (current != NULL) {\n        next = current->next;   // 1. Store the next node before overwriting\n        current->next = prev;   // 2. Reverse the link (point backwards)\n        prev = current;         // 3. Move prev forward\n        current = next;         // 4. Move current forward\n    }\n\n    // 'prev' now points to the new head (old tail)\n    return prev;\n}\n```\n\n## Step-by-Step Visualization\n\nLet's trace through with the list `1 → 2 → 3 → 4 → NULL`:\n\n```\nInitial:     prev=NULL,  current=1→2→3→4→NULL\n\nIteration 1: next=2,  1→NULL,  prev=1,  current=2\n             NULL←1   2→3→4→NULL\n\nIteration 2: next=3,  2→1,     prev=2→1, current=3\n             NULL←1←2  3→4→NULL\n\nIteration 3: next=4,  3→2→1,   prev=3→2→1, current=4\n             NULL←1←2←3  4→NULL\n\nIteration 4: next=NULL, 4→3→2→1, prev=4→3→2→1, current=NULL\n             NULL←1←2←3←4\n\nResult:      return prev → 4→3→2→1→NULL ✓\n```\n\n## Complexity Analysis\n\n| Metric | Complexity | Explanation |\n|--------|------------|-------------|\n| **Time** | **O(n)** | We visit each node exactly once in the `while` loop |\n| **Space**",
+      "finish_reason": "length",
+      "wall_s": 3.2377774189990305,
+      "completion_tokens": 512,
+      "decode_tps": 164.4301625843409,
+      "draft_tokens": 489,
+      "draft_accepted": 391,
+      "analysis": {
+       "han": 0,
+       "kana": 0,
+       "other_script": 0,
+       "latin_glued": [],
+       "latin_ext": 0,
+       "cjk_punct": 0,
+       "hangul": 0,
+       "samples": []
+      }
+     },
+     "identical_text": true
+    },
+    {
+     "prompt_index": 5,
+     "on": {
+      "text": "The rain arrives not as a single event but as a slow exhalation—the sky lowering itself over the harbor like a hand pressing down on wet paper. By two o'clock, the world beyond the breakwater has dissolved into a gray watercolor, gulls reduced to faint pencil strokes hovering against nothing.\n\nThe boardwalk planks have gone the color of old blood, slick and shining, and each drop that strikes them releases a smell—salt, creosote, something mineral and ancient turned upward from the wood. Painted shutters along Marine Street are closed; a few flicker with neon from inside, turning puddles into smears of red and blue. The ice cream stand is shuttered, its chalkboard sign blurring into a pale ghost of itself.\n\nA fisherman in a yellow oilskin coat ties his line tighter against the pilings, indifferent to the weather—he knows rain means the bass will feed. His boat knocks gently against the dock, the rope creaking with a sound like a low voice clearing its throat. Farther out, the ferry has stopped running; the channel is just churn now, pewter and slate, whitecaps dotting it like scattered sequins.\n\nInside the bait shop, a radio plays static-laced country music. An old man cleans hooks under a fluorescent tube, his movements small and precise, unhurried. The bell above the door hasn't rung all afternoon.\n\nThe rain intensifies—not a downpour but a thickening, as though the atmosphere itself has grown heavier with moisture. Roof gutters overflow in braided silver ropes. Wind pushes in from the east, carrying spray that reaches the street and licks at ankles. A newspaper tumbles past like a white flag surrendered to the elements.\n\nBy four, the light has not changed—it will not change—but the town has settled into its private rhythm: the tick of cooling engines, the drip-drip of eaves, the distant groan of a trawler's horn sounding through fog. The sea offers no horizon now, only water meeting water, and the town holds its breath inside the circle of its own warm windows, listening to the rain write its endless letter against the glass.",
+      "finish_reason": "stop",
+      "wall_s": 6.078540559999965,
+      "completion_tokens": 449,
+      "decode_tps": 75.26591953939902,
+      "draft_tokens": 411,
+      "draft_accepted": 174,
+      "analysis": {
+       "han": 0,
+       "kana": 0,
+       "other_script": 0,
+       "latin_glued": [],
+       "latin_ext": 0,
+       "cjk_punct": 0,
+       "hangul": 0,
+       "samples": []
+      }
+     },
+     "off": {
+      "text": "The rain arrives not as a single event but as a slow exhalation—the sky lowering itself over the harbor like a hand pressing down on wet paper. By two o'clock, the world beyond the breakwater has dissolved into a gray watercolor, gulls reduced to faint pencil strokes hovering against nothing.\n\nThe boardwalk planks have gone the color of old blood, slick and shining, and each drop that strikes them releases a smell—salt, creosote, something mineral and ancient turned upward from the wood. Painted shutters along Marine Street are closed; a few flicker with neon from inside, turning puddles into smears of red and blue. The ice cream stand is shuttered, its chalkboard sign blurring into a pale ghost of itself.\n\nA fisherman in a yellow oilskin coat ties his line tighter against the pilings, indifferent to the weather—he knows rain means the bass will feed. His boat knocks gently against the dock, the rope creaking with a sound like a low voice clearing its throat. Farther out, the ferry has stopped running; the channel is just churn now, pewter and slate, whitecaps dotting it like scattered sequins.\n\nInside the bait shop, a radio plays static-laced country music. An old man cleans hooks under a fluorescent tube, his movements small and precise, unhurried. The bell above the door hasn't rung all afternoon.\n\nThe rain intensifies—not a downpour but a thickening, as though the atmosphere itself has grown heavier with moisture. Roof gutters overflow in braided silver ropes. Wind pushes in from the east, carrying spray that reaches the street and licks at ankles. A newspaper tumbles past like a white flag surrendered to the elements.\n\nBy four, the light has not changed—it will not change—but the town has settled into its private rhythm: the tick of cooling engines, the drip-drip of eaves, the distant groan of a trawler's horn sounding through fog. The sea offers no horizon now, only water meeting water, and the town holds its breath inside the circle of its own warm windows, listening to the rain write its endless letter against the glass.",
+      "finish_reason": "stop",
+      "wall_s": 6.00052847599909,
+      "completion_tokens": 449,
+      "decode_tps": 76.28355376965254,
+      "draft_tokens": 422,
+      "draft_accepted": 178,
+      "analysis": {
+       "han": 0,
+       "kana": 0,
+       "other_script": 0,
+       "latin_glued": [],
+       "latin_ext": 0,
+       "cjk_punct": 0,
+       "hangul": 0,
+       "samples": []
+      }
+     },
+     "identical_text": true
+    },
+    {
+     "prompt_index": 6,
+     "off": {
+      "text": "Here is a numbered checklist for preparing your laptop before travelling abroad:\n\n1. **Back up all important files** to an external drive or cloud storage service before you leave.\n2. **Fully charge the battery** and pack your charger and any necessary adapters.\n3. **Check voltage compatibility** — confirm whether your charger supports dual voltage (100–240V) or if you need a plug adapter for your destination.\n4. **Download offline maps, documents, and entertainment** (movies, music, etc.) so you have access without internet.\n5. **Update your operating system and software** to reduce the chance of needing updates while abroad.\n6. **Enable device encryption** (e.g., BitLocker or FileVault) to protect your data if the laptop is lost or stolen.\n7. **Set a strong password or biometric lock** on your device.\n8. **Remove any sensitive browser data** or log out of unnecessary accounts if security is a concern.\n9. **Download VPN software** if you plan to use public Wi-Fi networks.\n10. **Disable automatic system updates** that might require restarts during your trip.\n11. **Pack the laptop in a padded bag or case** with room for clothing as cushioning.\n12. **Carry it in hand luggage** rather than checked baggage to prevent loss, damage, or theft.\n13. **Note down your device's serial number** and insurance details in case of loss or theft.\n14. **Close all unnecessary apps and programs** to save battery life during transit.\n15. **Check international warranty coverage** or note the location of authorized service centers at your destination.",
+      "finish_reason": "stop",
+      "wall_s": 3.455461790999834,
+      "completion_tokens": 356,
+      "decode_tps": 106.47362913164241,
+      "draft_tokens": 358,
+      "draft_accepted": 213,
+      "analysis": {
+       "han": 0,
+       "kana": 0,
+       "other_script": 0,
+       "latin_glued": [],
+       "latin_ext": 0,
+       "cjk_punct": 0,
+       "hangul": 0,
+       "samples": []
+      }
+     },
+     "on": {
+      "text": "Here is a numbered checklist for preparing your laptop before travelling abroad:\n\n1. **Back up all important files** to an external drive or cloud storage service before you leave.\n2. **Fully charge the battery** and pack your charger and any necessary adapters.\n3. **Check voltage compatibility** — confirm whether your charger supports dual voltage (100–240V) or if you need a plug adapter for your destination.\n4. **Download offline maps, documents, and entertainment** (movies, music, etc.) so you have access without internet.\n5. **Update your operating system and software** to reduce the chance of needing updates while abroad.\n6. **Enable device encryption** (e.g., BitLocker or FileVault) to protect your data if the laptop is lost or stolen.\n7. **Set a strong password or biometric lock** on your device.\n8. **Remove any sensitive browser data** or log out of unnecessary accounts if security is a concern.\n9. **Download VPN software** if you plan to use public Wi-Fi networks.\n10. **Disable automatic system updates** that might require restarts during your trip.\n11. **Pack the laptop in a padded bag or case** with room for clothing as cushioning.\n12. **Carry it in hand luggage** rather than checked baggage to prevent loss, damage, or theft.\n13. **Note down your device's serial number** and insurance details in case of loss or theft.\n14. **Close all unnecessary apps and programs** to save battery life during transit.\n15. **Check international warranty coverage** or note the location of authorized service centers at your destination.",
+      "finish_reason": "stop",
+      "wall_s": 3.4649591839988716,
+      "completion_tokens": 356,
+      "decode_tps": 106.49207285737852,
+      "draft_tokens": 364,
+      "draft_accepted": 213,
+      "analysis": {
+       "han": 0,
+       "kana": 0,
+       "other_script": 0,
+       "latin_glued": [],
+       "latin_ext": 0,
+       "cjk_punct": 0,
+       "hangul": 0,
+       "samples": []
+      }
+     },
+     "identical_text": true
+    },
+    {
+     "prompt_index": 7,
+     "on": {
+      "text": "# Binary Search in Rust\n\nHere's a complete implementation of binary search in Rust with detailed comments and unit tests:\n\n```rust\n/// Performs a binary search on a sorted slice.\n///\n/// # Arguments\n/// * `slice` - A sorted slice of comparable elements to search within.\n/// * `target` - The value to search for.\n///\n/// # Returns\n/// * `Some(usize)` - The index of the target if found.\n/// * `None` - If the target is not present in the slice.\n///\n/// # Time Complexity\n/// O(log n) — halves the search space each iteration.\n///\n/// # Space Complexity\n/// O(1) — iterative approach uses constant extra space.\n///\n/// # Panics\n/// Does not panic. Requires the input slice to be sorted for correct results.\n///\n/// # Examples\n/// ```\n/// let arr = [1, 3, 5, 7, 9];\n/// assert_eq!(binary_search(&arr, 5), Some(2));\n/// assert_eq!(binary_search(&arr, 4), None);\n/// ```\npub fn binary_search<T: Ord>(slice: &[T], target: &T) -> Option<usize> {\n    // Initialize two pointers: one at the start and one at the end of the slice.\n    let mut low: usize = 0;\n    let mut high: usize = slice.len();\n\n    // Continue searching while the search space is valid (low <= high).\n    while low < high {\n        // Calculate the middle index using a method that avoids overflow.\n        // `(high - low) / 2 + low` is equivalent to `(low + high) / 2`\n        // but safe from integer overflow for very large indices.\n        let mid = low + (high - low) / 2;\n\n        // Compare the middle element with the target.\n        match slice[mid].cmp(target) {\n            // Middle element equals the target — return its index.\n            std::cmp::Ordering::Equal => return Some(mid),\n            // Middle element is less than target — search the right half.\n            std::cmp::Ordering::Less => low = mid + 1,\n            // Middle element is greater than target — search the left half.\n            std::cmp::Ordering::Greater => high = mid",
+      "finish_reason": "length",
+      "wall_s": 3.3815822929991555,
+      "completion_tokens": 512,
+      "decode_tps": 156.6735607174624,
+      "draft_tokens": 494,
+      "draft_accepted": 385,
+      "analysis": {
+       "han": 0,
+       "kana": 0,
+       "other_script": 0,
+       "latin_glued": [],
+       "latin_ext": 0,
+       "cjk_punct": 0,
+       "hangul": 0,
+       "samples": []
+      }
+     },
+     "off": {
+      "text": "# Binary Search in Rust\n\nHere's a complete implementation of binary search in Rust with detailed comments and unit tests:\n\n```rust\n/// Performs a binary search on a sorted slice.\n///\n/// # Arguments\n/// * `slice` - A sorted slice of comparable elements to search within.\n/// * `target` - The value to search for.\n///\n/// # Returns\n/// * `Some(usize)` - The index of the target if found.\n/// * `None` - If the target is not present in the slice.\n///\n/// # Time Complexity\n/// O(log n) — halves the search space each iteration.\n///\n/// # Space Complexity\n/// O(1) — iterative approach uses constant extra space.\n///\n/// # Panics\n/// Does not panic. Requires the input slice to be sorted for correct results.\n///\n/// # Examples\n/// ```\n/// let arr = [1, 3, 5, 7, 9];\n/// assert_eq!(binary_search(&arr, 5), Some(2));\n/// assert_eq!(binary_search(&arr, 4), None);\n/// ```\npub fn binary_search<T: Ord>(slice: &[T], target: &T) -> Option<usize> {\n    // Initialize two pointers: one at the start and one at the end of the slice.\n    let mut low: usize = 0;\n    let mut high: usize = slice.len();\n\n    // Continue searching while the search space is valid (low <= high).\n    while low < high {\n        // Calculate the middle index using a method that avoids overflow.\n        // `(high - low) / 2 + low` is equivalent to `(low + high) / 2`\n        // but safe from integer overflow for very large indices.\n        let mid = low + (high - low) / 2;\n\n        // Compare the middle element with the target.\n        match slice[mid].cmp(target) {\n            // Middle element equals the target — return its index.\n            std::cmp::Ordering::Equal => return Some(mid),\n            // Middle element is less than target — search the right half.\n            std::cmp::Ordering::Less => low = mid + 1,\n            // Middle element is greater than target — search the left half.\n            std::cmp::Ordering::Greater => high = mid",
+      "finish_reason": "length",
+      "wall_s": 3.3563697200006573,
+      "completion_tokens": 512,
+      "decode_tps": 158.21247731201012,
+      "draft_tokens": 485,
+      "draft_accepted": 385,
+      "analysis": {
+       "han": 0,
+       "kana": 0,
+       "other_script": 0,
+       "latin_glued": [],
+       "latin_ext": 0,
+       "cjk_punct": 0,
+       "hangul": 0,
+       "samples": []
+      }
+     },
+     "identical_text": true
+    },
+    {
+     "prompt_index": 8,
+     "off": {
+      "text": "# How a Refrigerator Works! 🧊\n\nGreat question! Let me explain it in a fun way.\n\n## The Big Idea\nA refrigerator doesn't actually make \"cold.\" Instead, it **moves heat out** of the fridge and dumps it outside (that's why the back of your fridge feels warm!).\n\n## How It Does That\n\nThink of it like a **heat delivery system running in reverse**:\n\n1. **A special liquid called refrigerant** flows through coils (tubes) inside and outside the fridge.\n2. Inside the fridge, this liquid **evaporates** — turning from a liquid into a gas. This process *steals heat* from the food and air around it. (Same thing happens when sweat evaporates from your skin — it cools you down!)\n3. A **pump (compressor)** squeezes that gas, which warms it up.\n4. Outside the fridge, the hot gas travels through coils and **releases its heat** into the kitchen air, turning back into a liquid.\n5. Then it goes right back inside to do it all over again — **over and over**, day and night!\n\n## Cool Analogy 🎯\nImagine a **sponge** that soaks up water (heat), gets squeezed out somewhere else, then goes back to soak more. That's basically what the refrigerant does on repeat!\n\nThe whole cycle runs automatically thanks to a **thermostat** that turns things on and off to keep the perfect temperature. Pretty clever, right? 😊",
+      "finish_reason": "stop",
+      "wall_s": 3.688301763000709,
+      "completion_tokens": 322,
+      "decode_tps": 90.09874306830709,
+      "draft_tokens": 347,
+      "draft_accepted": 167,
+      "analysis": {
+       "han": 0,
+       "kana": 0,
+       "other_script": 0,
+       "latin_glued": [],
+       "latin_ext": 0,
+       "cjk_punct": 0,
+       "hangul": 0,
+       "samples": []
+      }
+     },
+     "on": {
+      "text": "# How a Refrigerator Works! 🧊\n\nGreat question! Let me explain it in a fun way.\n\n## The Big Idea\nA refrigerator doesn't actually make \"cold.\" Instead, it **moves heat out** of the fridge and dumps it outside (that's why the back of your fridge feels warm!).\n\n## How It Does That\n\nThink of it like a **heat delivery system running in reverse**:\n\n1. **A special liquid called refrigerant** flows through coils (tubes) inside and outside the fridge.\n2. Inside the fridge, this liquid **evaporates** — turning from a liquid into a gas. This process *steals heat* from the food and air around it. (Same thing happens when sweat evaporates from your skin — it cools you down!)\n3. A **pump (compressor)** squeezes that gas, which warms it up.\n4. Outside the fridge, the hot gas travels through coils and **releases its heat** into the kitchen air, turning back into a liquid.\n5. Then it goes right back inside to do it all over again — **over and over**, day and night!\n\n## Cool Analogy 🎯\nImagine a **sponge** that soaks up water (heat), gets squeezed out somewhere else, then goes back to soak more. That's basically what the refrigerant does on repeat!\n\nThe whole cycle runs automatically thanks to a **thermostat** that turns things on and off to keep the perfect temperature. Pretty clever, right? 😊",
+      "finish_reason": "stop",
+      "wall_s": 3.675514996999482,
+      "completion_tokens": 322,
+      "decode_tps": 90.61532128202896,
+      "draft_tokens": 363,
+      "draft_accepted": 169,
+      "analysis": {
+       "han": 0,
+       "kana": 0,
+       "other_script": 0,
+       "latin_glued": [],
+       "latin_ext": 0,
+       "cjk_punct": 0,
+       "hangul": 0,
+       "samples": []
+      }
+     },
+     "identical_text": true
+    },
+    {
+     "prompt_index": 9,
+     "on": {
+      "text": "Here are fifteen common English idioms and their meanings:\n\n1. **Break the ice** – To start a conversation or ease tension in a social setting.\n2. **Hit the nail on the head** – To describe exactly what is causing a situation or problem.\n3. **Piece of cake** – Something very easy to do.\n4. **Bite the bullet** – To endure a painful or difficult situation with courage.\n5. **Spill the beans** – To reveal secret or hidden information.\n6. **Burn the midnight oil** – To work or study late into the night.\n7. **The ball is in your court** – It's your turn to make a decision or take action.\n8. **Once in a blue moon** – Very rarely or occasionally.\n9. **Cost an arm and a leg** – To be very expensive.\n10. **Kick the bucket** – To die.\n11. **Under the weather** – Feeling sick or unwell.\n12. **Beat around the bush** – To avoid getting to the point; to delay addressing the main issue.\n13. **Pull someone's leg** – To joke with someone or tease them playfully.\n14. **The tip of the iceberg** – A small, visible part of a much larger issue or problem.\n15. **Call it a day** – To stop working or finish an activity for the day.",
+      "finish_reason": "stop",
+      "wall_s": 2.7742762339985347,
+      "completion_tokens": 305,
+      "decode_tps": 114.55906395259704,
+      "draft_tokens": 351,
+      "draft_accepted": 197,
+      "analysis": {
+       "han": 0,
+       "kana": 0,
+       "other_script": 0,
+       "latin_glued": [],
+       "latin_ext": 0,
+       "cjk_punct": 0,
+       "hangul": 0,
+       "samples": []
+      }
+     },
+     "off": {
+      "text": "Here are fifteen common English idioms and their meanings:\n\n1. **Break the ice** – To start a conversation or ease tension in a social setting.\n2. **Hit the nail on the head** – To describe exactly what is causing a situation or problem.\n3. **Piece of cake** – Something very easy to do.\n4. **Bite the bullet** – To endure a painful or difficult situation with courage.\n5. **Spill the beans** – To reveal secret or hidden information.\n6. **Burn the midnight oil** – To work or study late into the night.\n7. **The ball is in your court** – It's your turn to make a decision or take action.\n8. **Once in a blue moon** – Very rarely or occasionally.\n9. **Cost an arm and a leg** – To be very expensive.\n10. **Kick the bucket** – To die.\n11. **Under the weather** – Feeling sick or unwell.\n12. **Beat around the bush** – To avoid getting to the point; to delay addressing the main issue.\n13. **Pull someone's leg** – To joke with someone or tease them playfully.\n14. **The tip of the iceberg** – A small, visible part of a much larger issue or problem.\n15. **Call it a day** – To stop working or finish an activity for the day.",
+      "finish_reason": "stop",
+      "wall_s": 2.7465441020012804,
+      "completion_tokens": 305,
+      "decode_tps": 116.02899128375344,
+      "draft_tokens": 338,
+      "draft_accepted": 197,
+      "analysis": {
+       "han": 0,
+       "kana": 0,
+       "other_script": 0,
+       "latin_glued": [],
+       "latin_ext": 0,
+       "cjk_punct": 0,
+       "hangul": 0,
+       "samples": []
+      }
+     },
+     "identical_text": true
+    },
+    {
+     "prompt_index": 10,
+     "off": {
+      "text": "# Bash Script: Directory Backup with Rotation\n\n```bash\n#!/usr/bin/env bash\n#\n# backup.sh — Backs up a directory into a dated tar.gz archive\n#             and retains only the last 7 archives.\n#\n# Usage: ./backup.sh <source_directory> <backup_destination>\n\nset -euo pipefail\n\n# ─── Configuration ──────────────────────────────────────────────\nARCHIVE_COUNT=7          # Number of old archives to keep\nDATESTAMP=$(date +%Y%m%d_%H%M%S)\n\n# ─── Argument Validation ────────────────────────────────────────\nif [[ $# -ne 2 ]]; then\n    echo \"Usage: $0 <source_directory> <backup_destination>\" >&2\n    exit 1\nfi\n\nSOURCE_DIR=\"$1\"\nBACKUP_DIR=\"$2\"\n\n# Verify source directory exists\nif [[ ! -d \"$SOURCE_DIR\" ]]; then\n    echo \"Error: Source directory '$SOURCE_DIR' does not exist.\" >&2\n    exit 1\nfi\n\n# Create backup destination if it doesn't exist\nif [[ ! -d \"$BACKUP_DIR\" ]]; then\n    mkdir -p \"$BACKUP_DIR\"\n    echo \"Created backup destination: $BACKUP_DIR\"\nfi\n\n# ─── Create Archive ─────────────────────────────────────────────\nARCHIVE_NAME=\"backup_${DATESTAMP}.tar.gz\"\nARCHIVE_PATH=\"${BACKUP_DIR}/${ARCHIVE_NAME}\"\n\necho \"Backing up '$SOURCE_DIR' → '$ARCHIVE_PATH' ...\"\ntar -czf \"$ARCHIVE_PATH\" -C \"$(dirname \"$SOURCE_DIR\")\" \"$(basename \"$SOURCE_DIR\")\"\n\nif [[ $? -eq 0 ]]; then\n    echo \"Archive created successfully: $ARCHIVE_PATH\"\nelse\n    echo \"Error: Failed to create archive.\" >&2\n    exit 1\nfi\n\n# ─── Rotate Old Archives (keep last 7) ──────────────────────────\necho \"Rotating old archives (keeping last $ARCHIVE_COUNT)...\"\n\n# List archives sorted by name (newest first), delete everything beyond ARCHIVE_COUNT\nmapfile -t OLD_ARCHIVES < <(\n    ls -1t \"${BACKUP_DIR}\"/backup_*.tar.gz 2>/dev/null | tail -n +$((ARCHIVE_COUNT + 1))\n)\n\nfor archive in \"${OLD_ARCHIVES[@]}",
+      "finish_reason": "length",
+      "wall_s": 3.6302829010001005,
+      "completion_tokens": 512,
+      "decode_tps": 145.874693207179,
+      "draft_tokens": 520,
+      "draft_accepted": 375,
+      "analysis": {
+       "han": 0,
+       "kana": 0,
+       "other_script": 0,
+       "latin_glued": [],
+       "latin_ext": 0,
+       "cjk_punct": 0,
+       "hangul": 0,
+       "samples": []
+      }
+     },
+     "on": {
+      "text": "# Bash Script: Directory Backup with Rotation\n\n```bash\n#!/usr/bin/env bash\n#\n# backup.sh — Backs up a directory into a dated tar.gz archive\n#             and retains only the last 7 archives.\n#\n# Usage: ./backup.sh <source_directory> <backup_destination>\n\nset -euo pipefail\n\n# ─── Configuration ──────────────────────────────────────────────\nARCHIVE_COUNT=7          # Number of old archives to keep\nDATESTAMP=$(date +%Y%m%d_%H%M%S)\n\n# ─── Argument Validation ────────────────────────────────────────\nif [[ $# -ne 2 ]]; then\n    echo \"Usage: $0 <source_directory> <backup_destination>\" >&2\n    exit 1\nfi\n\nSOURCE_DIR=\"$1\"\nBACKUP_DIR=\"$2\"\n\n# Verify source directory exists\nif [[ ! -d \"$SOURCE_DIR\" ]]; then\n    echo \"Error: Source directory '$SOURCE_DIR' does not exist.\" >&2\n    exit 1\nfi\n\n# Create backup destination if it doesn't exist\nif [[ ! -d \"$BACKUP_DIR\" ]]; then\n    mkdir -p \"$BACKUP_DIR\"\n    echo \"Created backup destination: $BACKUP_DIR\"\nfi\n\n# ─── Create Archive ─────────────────────────────────────────────\nARCHIVE_NAME=\"backup_${DATESTAMP}.tar.gz\"\nARCHIVE_PATH=\"${BACKUP_DIR}/${ARCHIVE_NAME}\"\n\necho \"Backing up '$SOURCE_DIR' → '$ARCHIVE_PATH' ...\"\ntar -czf \"$ARCHIVE_PATH\" -C \"$(dirname \"$SOURCE_DIR\")\" \"$(basename \"$SOURCE_DIR\")\"\n\nif [[ $? -eq 0 ]]; then\n    echo \"Archive created successfully: $ARCHIVE_PATH\"\nelse\n    echo \"Error: Failed to create archive.\" >&2\n    exit 1\nfi\n\n# ─── Rotate Old Archives (keep last 7) ──────────────────────────\necho \"Rotating old archives (keeping last $ARCHIVE_COUNT)...\"\n\n# List archives sorted by name (newest first), delete everything beyond ARCHIVE_COUNT\nmapfile -t OLD_ARCHIVES < <(\n    ls -1t \"${BACKUP_DIR}\"/backup_*.tar.gz 2>/dev/null | tail -n +$((ARCHIVE_COUNT + 1))\n)\n\nfor archive in \"${OLD_ARCHIVES[@]}",
+      "finish_reason": "length",
+      "wall_s": 3.615345244999844,
+      "completion_tokens": 512,
+      "decode_tps": 146.77996861281812,
+      "draft_tokens": 518,
+      "draft_accepted": 375,
+      "analysis": {
+       "han": 0,
+       "kana": 0,
+       "other_script": 0,
+       "latin_glued": [],
+       "latin_ext": 0,
+       "cjk_punct": 0,
+       "hangul": 0,
+       "samples": []
+      }
+     },
+     "identical_text": true
+    },
+    {
+     "prompt_index": 11,
+     "on": {
+      "text": "# The Letter in the Bottle\n\nThe supply boat had left two days ago, and with it came the silence that was his only companion. Elias Marsh climbed the spiral stairs of the Ardmore Light, his hand brushing the damp wall as he always did, counting steps not for solitude but for habit—127, then 128, then 129.\n\nHe found it on the third morning.\n\nNot the letter itself—that was later—but the sound. A glass bottle, corked and sealed with black wax, wedged between the rocks below the cliff face where the tide had deposited it overnight. He recognized no one's handwriting on the wax. No local seal.\n\nInside, a single sheet of paper, folded twice. The ink was faded to the color of weak tea.\n\n*My dearest Cora,*\n\n*If you are reading this, then I have finally done what I could not say aloud. The house on Harrow Lane is sold. The garden will go untended. I am taking the ferry to the island at last—the one we drew on the map as boys, the one with the lighthouse that never existed except in our imagining.*\n\n*I do not expect you to follow. I only needed you to know that I kept the promise we made when we were seven: that one of us would find the sea's edge alone, and the other would tend the light.*\n\n*I am tending it now.*\n\n*All my love, from across the water,*\n*Thomas*\n\nElias read it twice. Then a third time, more slowly. He sat on the cold stone floor with his back against the stairwell wall, the salt air pressing in through the open door above.\n\nHe thought of his own Cora, dead these eleven winters, and the words he had never managed to speak into her silence. He thought of how carefully he had trimmed the wick each night, how faithfully he had turned it on at dusk—not because ships required it, though they did, but because somewhere inside him he had believed that tending a light was the same as keeping a promise.\n\nHe folded the letter along its original creases. He placed it back in the bottle and recorked it. Then he carried it to the lantern room and set it in the windowsill where the glass caught the dying sun, so that anyone who passed by on the water might see it glowing there—a small, warm signal, legible only to the heart.\n\nThat night,",
+      "finish_reason": "length",
+      "wall_s": 6.143796037000357,
+      "completion_tokens": 512,
+      "decode_tps": 84.94634922473014,
+      "draft_tokens": 460,
+      "draft_accepted": 236,
+      "analysis": {
+       "han": 0,
+       "kana": 0,
+       "other_script": 0,
+       "latin_glued": [],
+       "latin_ext": 0,
+       "cjk_punct": 0,
+       "hangul": 0,
+       "samples": []
+      }
+     },
+     "off": {
+      "text": "# The Letter in the Bottle\n\nThe supply boat had left two days ago, and with it came the silence that was his only companion. Elias Marsh climbed the spiral stairs of the Ardmore Light, his hand brushing the damp wall as he always did, counting steps not for solitude but for habit—127, then 128, then 129.\n\nHe found it on the third morning.\n\nNot the letter itself—that was later—but the sound. A glass bottle, corked and sealed with black wax, wedged between the rocks below the cliff face where the tide had deposited it overnight. He recognized no one's handwriting on the wax. No local seal.\n\nInside, a single sheet of paper, folded twice. The ink was faded to the color of weak tea.\n\n*My dearest Cora,*\n\n*If you are reading this, then I have finally done what I could not say aloud. The house on Harrow Lane is sold. The garden will go untended. I am taking the ferry to the island at last—the one we drew on the map as boys, the one with the lighthouse that never existed except in our imagining.*\n\n*I do not expect you to follow. I only needed you to know that I kept the promise we made when we were seven: that one of us would find the sea's edge alone, and the other would tend the light.*\n\n*I am tending it now.*\n\n*All my love, from across the water,*\n*Thomas*\n\nElias read it twice. Then a third time, more slowly. He sat on the cold stone floor with his back against the stairwell wall, the salt air pressing in through the open door above.\n\nHe thought of his own Cora, dead these eleven winters, and the words he had never managed to speak into her silence. He thought of how carefully he had trimmed the wick each night, how faithfully he had turned it on at dusk—not because ships required it, though they did, but because somewhere inside him he had believed that tending a light was the same as keeping a promise.\n\nHe folded the letter along its original creases. He placed it back in the bottle and recorked it. Then he carried it to the lantern room and set it in the windowsill where the glass caught the dying sun, so that anyone who passed by on the water might see it glowing there—a small, warm signal, legible only to the heart.\n\nThat night,",
+      "finish_reason": "length",
+      "wall_s": 6.111416296000243,
+      "completion_tokens": 512,
+      "decode_tps": 85.45843128765392,
+      "draft_tokens": 483,
+      "draft_accepted": 239,
+      "analysis": {
+       "han": 0,
+       "kana": 0,
+       "other_script": 0,
+       "latin_glued": [],
+       "latin_ext": 0,
+       "cjk_punct": 0,
+       "hangul": 0,
+       "samples": []
+      }
+     },
+     "identical_text": true
+    }
+   ]
+  }
+ }
+}

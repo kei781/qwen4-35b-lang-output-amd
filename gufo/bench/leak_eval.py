@@ -34,6 +34,11 @@ GREEK_OK = set("μΩπΔΣ")
 # A lowercase Latin word glued to Hangul ("magical한"): same-script for the
 # policy (Latin is allowed), reported separately.
 LATIN_GLUED = re.compile(r"[A-Za-z]*[a-z]{2,}(?=[가-힣])")
+# Latin letters beyond ASCII (Vietnamese "đủ", "é", fullwidth Latin): allowed
+# by `ko` (Latin script), refused by `ko-strict`.
+LATIN_EXT = re.compile("[\u00C0-\u00D6\u00D8-\u00F6\u00F8-\u024F\u1E00-\u1EFF\uFF21-\uFF3A\uFF41-\uFF5A]")
+# CJK-only sentence punctuation (ideographic comma/full stop, katakana middle dot).
+CJK_PUNCT = re.compile("[\u3001\u3002\u30FB\uFF61\uFF64\uFF65]")
 
 
 def analyze(text: str) -> dict:
@@ -43,6 +48,8 @@ def analyze(text: str) -> dict:
         "kana": len(KANA.findall(text)),
         "other_script": len(OTHER.findall(text)) + len(greek),
         "latin_glued": LATIN_GLUED.findall(text),
+        "latin_ext": len(LATIN_EXT.findall(text)),
+        "cjk_punct": len(CJK_PUNCT.findall(text)),
         "hangul": len(re.findall(r"[가-힣]", text)),
         "samples": sorted(set(HAN.findall(text) + KANA.findall(text) + OTHER.findall(text) + greek))[:20],
     }
@@ -101,6 +108,10 @@ def summarize(runs: list[dict], arm: str) -> dict:
         "other_script_chars": sum(r["analysis"]["other_script"] for r in rs),
         "responses_with_latin_glued": sum(1 for r in rs if r["analysis"]["latin_glued"]),
         "latin_glued_total": sum(len(r["analysis"]["latin_glued"]) for r in rs),
+        "responses_with_latin_ext": sum(1 for r in rs if r["analysis"].get("latin_ext")),
+        "latin_ext_chars": sum(r["analysis"].get("latin_ext", 0) for r in rs),
+        "responses_with_cjk_punct": sum(1 for r in rs if r["analysis"].get("cjk_punct")),
+        "cjk_punct_chars": sum(r["analysis"].get("cjk_punct", 0) for r in rs),
         "completion_tokens": sum(r["completion_tokens"] or 0 for r in rs),
         "decode_tps_median": statistics.median(tps) if tps else None,
         "decode_tps_mean": statistics.fmean(tps) if tps else None,
@@ -115,6 +126,8 @@ def main() -> int:
     ap.add_argument("--prompts", required=True)
     ap.add_argument("--out", required=True)
     ap.add_argument("--profile", default="ko")
+    ap.add_argument("--only-on", action="store_true",
+                    help="run only the profile arm (compare against an earlier run's off arm)")
     ap.add_argument("--max-tokens", type=int, default=768)
     ap.add_argument("--greedy", action=argparse.BooleanOptionalAction, default=True)
     ap.add_argument("--sampled-seeds", type=int, nargs="*", default=[])
@@ -136,12 +149,16 @@ def main() -> int:
         runs = []
         for i, prompt in enumerate(prompts):
             arms = ["off", args.profile] if i % 2 == 0 else [args.profile, "off"]
+            if args.only_on:
+                arms = [args.profile]
             run = {"prompt_index": i}
             for arm in arms:
                 r = chat(args.url, args.model, spec["system"], prompt, arm, args.max_tokens,
                          temperature, seed, api_key, args.timeout)
                 r["analysis"] = analyze(r["text"])
                 run["on" if arm != "off" else "off"] = r
+            if args.only_on:
+                run["off"] = run["on"]
             run["identical_text"] = run["on"]["text"] == run["off"]["text"]
             runs.append(run)
             a, b = run["off"], run["on"]
