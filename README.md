@@ -26,6 +26,8 @@
   <a href="docs/security-audit.md">Security &amp; Privacy Audit</a>
 </p>
 
+> **AMD / gufo port:** [`gufo/`](gufo/README.md) ports the same UTF-8 byte-level DFA to the gufo engine on AMD Strix Halo (`gfx1151`) with DFlash2 speculative decoding (opt-in `GUFO_LANG_POLICY` / `"lang_policy"`, lossless verification, exhaustive 0-mismatch equivalence with `native/qwen4_policy.hpp`).
+
 > Built as the multilingual Qwen4 successor to [Burntgogi/qwen38-fn-ko-output](https://github.com/Burntgogi/qwen38-fn-ko-output). It runs as an independent repository targeting **Strata 0.1.75.1** (`q4_lite`, `--pipeline-windows 2`, `--layer-split`, MTP speculative decoding) and **15 language profiles**.
 
 ---

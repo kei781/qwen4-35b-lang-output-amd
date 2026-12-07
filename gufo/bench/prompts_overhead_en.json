@@ -1,0 +1,17 @@
+{
+  "system": "You are a helpful assistant. Answer in English.",
+  "prompts": [
+    "List twenty practical tips for keeping a small vegetable garden healthy, one line each.",
+    "Write a Python function that parses an ISO 8601 date string without external libraries, with docstring and tests.",
+    "Write a short essay about why people enjoy long walks in the city at night.",
+    "List the planets of the solar system with one interesting fact about each.",
+    "Write a C function that reverses a singly linked list, and explain its complexity.",
+    "Describe a rainy afternoon in a seaside town in vivid prose.",
+    "Give a numbered checklist for preparing a laptop before travelling abroad.",
+    "Implement binary search in Rust with unit tests and comments.",
+    "Explain how a refrigerator works to a curious ten-year-old.",
+    "List fifteen common English idioms with their meanings.",
+    "Write a bash script that backs up a directory into a dated tar.gz archive and keeps the last seven archives.",
+    "Write a short story about a lighthouse keeper who finds an unexpected letter."
+  ]
+}

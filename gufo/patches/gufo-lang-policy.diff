@@ -1,0 +1,2445 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index a4652926..338f0972 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -421,6 +421,7 @@ add_library(gufo_core STATIC
+   src/runtime/constraint/json_schema_lexeme.cpp
+   src/runtime/constraint/json_schema_regex.cpp
+   src/runtime/lora/adapter.cpp
++  src/runtime/sampling/lang_policy.cpp
+   src/runtime/sampling/sampling.cpp
+   src/runtime/hip/hipblaslt_plan_database.cpp
+   src/runtime/quant/ggml_dequant.cpp
+diff --git a/src/ext/text.cpp b/src/ext/text.cpp
+index 05a4a081..f0aa7749 100644
+--- a/src/ext/text.cpp
++++ b/src/ext/text.cpp
+@@ -1,5 +1,7 @@
+ #include "src/ext/text.hpp"
+ 
++#include "src/runtime/sampling/lang_policy.hpp"
++
+ #include <algorithm>
+ #include <charconv>
+ #include <deque>
+@@ -105,6 +107,24 @@ std::size_t TextModelRunner::PrepareConstraintVocabulary() const {
+   return constraint_vocabulary_ ? constraint_vocabulary_->size() : 0;
+ }
+ 
++std::shared_ptr<const sampling::LanguagePolicy>
++TextModelRunner::BindLanguagePolicy(std::string_view profile) const {
++  const std::lock_guard lock(constraint_mutex_);
++  for (const auto& policy : language_policies_)
++    if (policy->profile() == profile)
++      return policy;
++  if (!constraint_vocabulary_)
++    constraint_vocabulary_ = BuildConstraintVocabulary();
++  if (!constraint_vocabulary_)
++    throw std::invalid_argument("model does not support language policies");
++  const auto& vocabulary = *constraint_vocabulary_;
++  auto policy = sampling::LanguagePolicy::Compile(
++      profile, static_cast<std::uint32_t>(vocabulary.size()),
++      [&](std::uint32_t token) { return vocabulary.text(token); });
++  language_policies_.push_back(policy);
++  return policy;
++}
++
+ ReasoningMarkup TextModelRunner::ReasoningDelimiters() const {
+   const auto tags = ReasoningBudgetTags();
+   const auto close = tags.ends.empty() ? tags.forced_end : tags.ends.front();
+diff --git a/src/ext/text.hpp b/src/ext/text.hpp
+index 1e74ee4a..dabd754d 100644
+--- a/src/ext/text.hpp
++++ b/src/ext/text.hpp
+@@ -555,6 +555,12 @@ public:
+   [[nodiscard]] std::shared_ptr<const sampling::TokenConstraint> BindConstraint(
+       std::shared_ptr<const sampling::JsonConstraint> grammar) const;
+   std::size_t PrepareConstraintVocabulary() const;
++  /// The compiled output script policy `profile` (lang_policy.hpp) for this
++  /// runner's vocabulary, built once per profile. Throws
++  /// std::invalid_argument for an unknown profile or a runner without a
++  /// constraint vocabulary.
++  [[nodiscard]] std::shared_ptr<const sampling::LanguagePolicy>
++  BindLanguagePolicy(std::string_view profile) const;
+ 
+   using ReasoningTags = ext::ReasoningTags;
+   [[nodiscard]] virtual ReasoningTags ReasoningBudgetTags() const {
+@@ -768,6 +774,8 @@ private:
+       constraint_vocabulary_;
+   mutable std::vector<std::shared_ptr<const sampling::TokenConstraint>>
+       constraints_;
++  mutable std::vector<std::shared_ptr<const sampling::LanguagePolicy>>
++      language_policies_;
+   mutable std::shared_ptr<const std::vector<bool>> partial_utf8_;
+   mutable std::shared_ptr<const std::vector<bool>> blank_tokens_;
+ };
+diff --git a/src/runtime/constraint/json_constraint.hpp b/src/runtime/constraint/json_constraint.hpp
+index 709edc54..a14f289c 100644
+--- a/src/runtime/constraint/json_constraint.hpp
++++ b/src/runtime/constraint/json_constraint.hpp
+@@ -250,6 +250,10 @@ public:
+                             const JsonConstraint::State& state,
+                             std::uint32_t token) const;
+   [[nodiscard]] std::size_t size() const { return pieces_.size(); }
++  /// Token `token`'s text as the reader wrote it.
++  [[nodiscard]] const std::string& text(std::uint32_t token) const {
++    return pieces_.at(token).text;
++  }
+ 
+ private:
+   friend struct TokenConstraint;
+diff --git a/src/runtime/sampling/lang_policy.cpp b/src/runtime/sampling/lang_policy.cpp
+new file mode 100644
+index 00000000..af332589
+--- /dev/null
++++ b/src/runtime/sampling/lang_policy.cpp
+@@ -0,0 +1,345 @@
++#include "src/runtime/sampling/lang_policy.hpp"
++
++#include <algorithm>
++#include <cstdlib>
++#include <cstring>
++#include <iterator>
++#include <limits>
++#include <stdexcept>
++#include <unordered_map>
++#include <utility>
++
++// A port of qwen4-35B-lang-output's native/qwen4_policy.hpp (ByteDfa::build
++// and CompiledPolicy::compile, Apache-2.0) without its token-budget distances:
++// gufo ends requests at their token budget, which may split a character as
++// unmasked decoding may.
++
++namespace gufo::sampling {
++namespace {
++
++struct LanguageProfileTable {
++  std::string_view name;
++  std::uint16_t roots;
++  const std::uint32_t* runs;
++  std::size_t count;
++};
++
++#include "src/runtime/sampling/lang_policy_tables.inc"
++
++using State = LanguagePolicy::State;
++constexpr State kInvalid = LanguagePolicy::kInvalid;
++constexpr std::uint32_t kCodepoints = 0x110000U;
++
++enum : std::uint8_t {
++  kForbidden = 0,
++  kNeutral = 1,
++  kBaseGeneral = 2,
++  kBaseKana = 3,
++  kBaseCyrl = 4,
++  kCombGeneral = 5,
++  kCombKana = 6,
++  kCombCyrl = 7,
++};
++
++const LanguageProfileTable* FindProfile(std::string_view name) noexcept {
++  for (const auto& table : kLanguageProfiles)
++    if (table.name == name)
++      return &table;
++  return nullptr;
++}
++
++// The root a codepoint of class `cls` leads to from root `r`.
++State TargetRoot(State r, std::uint8_t cls, std::uint16_t nr) noexcept {
++  switch (cls) {
++    case kNeutral:
++      return 0;
++    case kBaseGeneral:
++      return 1;
++    case kBaseKana:
++      return nr >= 3 ? 2 : kInvalid;
++    case kBaseCyrl:
++      return nr >= 4 ? 3 : (nr == 3 ? 2 : kInvalid);
++    case kCombGeneral:
++      return r == 0 ? kInvalid : r;
++    case kCombKana:
++      return (nr >= 3 && r == 2) ? 2 : kInvalid;
++    case kCombCyrl: {
++      const State cyrl = nr >= 4 ? 3 : (nr == 3 ? 2 : kInvalid);
++      return (cyrl != kInvalid && r == cyrl) ? cyrl : kInvalid;
++    }
++    default:
++      return kInvalid;
++  }
++}
++
++std::vector<std::uint8_t> ExpandClasses(const LanguageProfileTable& table) {
++  std::vector<std::uint8_t> cls(kCodepoints, kForbidden);
++  for (std::size_t i = 0; i < table.count; ++i) {
++    const std::uint32_t first = table.runs[i] >> 8U;
++    const std::uint32_t end =
++        i + 1 < table.count ? table.runs[i + 1] >> 8U : kCodepoints;
++    if (first >= end || end > kCodepoints)
++      throw std::logic_error("language policy table is malformed");
++    std::fill(cls.begin() + first, cls.begin() + end,
++              static_cast<std::uint8_t>(table.runs[i] & 0xFFU));
++  }
++  return cls;
++}
++
++struct RowHash {
++  std::size_t operator()(const std::array<State, 64>& row) const noexcept {
++    std::uint64_t h = 14695981039346656037ULL;
++    for (std::size_t i = 0; i < 16; ++i) {
++      std::uint64_t w = 0;
++      std::memcpy(&w, row.data() + i * 4, sizeof(w));
++      h = (h ^ w) * 1099511628211ULL;
++    }
++    return static_cast<std::size_t>(h);
++  }
++};
++
++}  // namespace
++
++bool LanguagePolicy::KnownProfile(std::string_view profile) noexcept {
++  return FindProfile(profile) != nullptr;
++}
++
++std::string LanguagePolicy::ProfileList() {
++  std::string list;
++  for (const auto& table : kLanguageProfiles) {
++    if (!list.empty())
++      list += ", ";
++    list += table.name;
++  }
++  return list;
++}
++
++const std::string& LanguagePolicy::DefaultProfile() {
++  static const std::string profile = [] {
++    const char* value = std::getenv("GUFO_LANG_POLICY");
++    return std::string(value != nullptr ? value : "");
++  }();
++  return profile;
++}
++
++State LanguagePolicy::Step(State state, std::uint8_t byte) const noexcept {
++  if (state < roots_)
++    return root_trans_[state][byte];
++  const std::size_t mid = std::size_t{state} - roots_;
++  if (byte < 0x80U || byte >= 0xC0U || mid >= mid_trans_.size())
++    return kInvalid;
++  return mid_trans_[mid][byte - 0x80U];
++}
++
++State LanguagePolicy::StepBytes(State state,
++                                std::span<const std::uint8_t> bytes) const
++    noexcept {
++  for (const auto byte : bytes) {
++    state = Step(state, byte);
++    if (state == kInvalid)
++      break;
++  }
++  return state;
++}
++
++State LanguagePolicy::Advance(State state, std::uint32_t token) const noexcept {
++  if (!Allows(state, token))
++    return Start();
++  const auto next = StepBytes(
++      state, std::span(bytes_).subspan(offsets_[token],
++                                       offsets_[token + 1] - offsets_[token]));
++  return next == kInvalid ? Start() : next;
++}
++
++const std::shared_ptr<const TokenBitmask>& LanguagePolicy::Bitmask(
++    State state) const {
++  if (state >= bitmasks_.size())
++    throw std::out_of_range("language policy state out of range");
++  return bitmasks_[state];
++}
++
++std::shared_ptr<const std::vector<std::uint8_t>> LanguagePolicy::ByteMask(
++    State state) const {
++  const auto& bits = Bitmask(state);
++  const std::lock_guard lock(byte_mutex_);
++  auto& cached = byte_masks_[state];
++  if (!cached) {
++    auto mask = std::make_shared<std::vector<std::uint8_t>>(vocab_size_, 0);
++    for (std::uint32_t t = 0; t < vocab_size_; ++t)
++      (*mask)[t] = static_cast<std::uint8_t>((bits->words[t >> 5U] >>
++                                              (t & 31U)) &
++                                             1U);
++    cached = std::move(mask);
++  }
++  return cached;
++}
++
++std::size_t LanguagePolicy::AllowedCount(State state) const {
++  std::size_t count = 0;
++  for (const auto word : Bitmask(state)->words)
++    count += static_cast<std::size_t>(__builtin_popcount(word));
++  return count;
++}
++
++std::size_t LanguagePolicy::ResidentBytes() const noexcept {
++  std::size_t bytes = root_trans_.size() * sizeof(root_trans_[0]) +
++                      mid_trans_.size() * sizeof(mid_trans_[0]) +
++                      offsets_.size() * sizeof(std::uint32_t) + bytes_.size();
++  for (const auto& mask : bitmasks_)
++    bytes += mask->words.size() * sizeof(std::uint32_t);
++  return bytes;
++}
++
++std::shared_ptr<const LanguagePolicy> LanguagePolicy::Compile(
++    std::string_view profile, std::uint32_t vocab_size,
++    const std::function<std::string(std::uint32_t)>& piece) {
++  const auto* table = FindProfile(profile);
++  if (table == nullptr)
++    throw std::invalid_argument("unknown language policy profile '" +
++                                std::string(profile) +
++                                "' (known: " + ProfileList() + ")");
++  if (vocab_size == 0 || !piece)
++    throw std::invalid_argument("language policy needs a vocabulary");
++  const std::uint16_t nr = table->roots;
++  if (nr < 2 || nr > 4)
++    throw std::logic_error("language policy table has invalid roots");
++  const auto cls = ExpandClasses(*table);
++
++  std::shared_ptr<LanguagePolicy> p(new LanguagePolicy());
++  p->profile_ = std::string(profile);
++  p->vocab_size_ = vocab_size;
++  p->roots_ = nr;
++
++  // ByteDfa::build: root rows over lead bytes, interned rows for each
++  // partial character.
++  p->root_trans_.assign(nr, {});
++  for (auto& row : p->root_trans_)
++    row.fill(kInvalid);
++  std::unordered_map<std::array<State, 64>, State, RowHash> intern;
++  const auto put = [&](const std::array<State, 64>& row) -> State {
++    if (std::all_of(row.begin(), row.end(),
++                    [](State v) { return v == kInvalid; }))
++      return kInvalid;
++    if (const auto it = intern.find(row); it != intern.end())
++      return it->second;
++    const std::size_t id = std::size_t{nr} + p->mid_trans_.size();
++    if (id >= kInvalid)
++      throw std::runtime_error("language policy state limit exceeded");
++    p->mid_trans_.push_back(row);
++    return intern.emplace(row, static_cast<State>(id)).first->second;
++  };
++  const auto leaf = [&](State r, std::uint32_t base) {
++    std::array<State, 64> row{};
++    for (std::uint32_t c = 0; c < 64U; ++c) {
++      const auto k = cls[base | c];
++      row[c] = k != kForbidden ? TargetRoot(r, k, nr) : kInvalid;
++    }
++    return put(row);
++  };
++  for (std::uint32_t cp = 0; cp < 0x80U; ++cp)
++    if (cls[cp] != kForbidden)
++      for (State r = 0; r < nr; ++r)
++        p->root_trans_[r][cp] = TargetRoot(r, cls[cp], nr);
++  for (State r = 0; r < nr; ++r) {
++    for (std::uint32_t b0 = 0xC2U; b0 <= 0xDFU; ++b0)
++      p->root_trans_[r][b0] = leaf(r, (b0 & 0x1FU) << 6U);
++    for (std::uint32_t b0 = 0xE0U; b0 <= 0xEFU; ++b0) {
++      std::array<State, 64> r1{};
++      r1.fill(kInvalid);
++      const std::uint32_t lo = b0 == 0xE0U ? 0x20U : 0U;
++      const std::uint32_t hi = b0 == 0xEDU ? 0x1FU : 0x3FU;
++      for (std::uint32_t c1 = lo; c1 <= hi; ++c1)
++        r1[c1] = leaf(r, ((b0 & 0x0FU) << 12U) | (c1 << 6U));
++      p->root_trans_[r][b0] = put(r1);
++    }
++    for (std::uint32_t b0 = 0xF0U; b0 <= 0xF4U; ++b0) {
++      std::array<State, 64> r1{};
++      r1.fill(kInvalid);
++      const std::uint32_t lo = b0 == 0xF0U ? 0x10U : 0U;
++      const std::uint32_t hi = b0 == 0xF4U ? 0x0FU : 0x3FU;
++      for (std::uint32_t c1 = lo; c1 <= hi; ++c1) {
++        std::array<State, 64> r2{};
++        r2.fill(kInvalid);
++        for (std::uint32_t c2 = 0; c2 < 64U; ++c2)
++          r2[c2] = leaf(r, ((b0 & 0x07U) << 18U) | (c1 << 12U) | (c2 << 6U));
++        r1[c1] = put(r2);
++      }
++      p->root_trans_[r][b0] = put(r1);
++    }
++  }
++  const std::size_t states = std::size_t{nr} + p->mid_trans_.size();
++
++  // Token bytes.
++  p->offsets_.assign(std::size_t{vocab_size} + 1, 0);
++  std::vector<std::uint32_t> continuation;
++  for (std::uint32_t t = 0; t < vocab_size; ++t) {
++    const auto text = piece(t);
++    p->bytes_.insert(p->bytes_.end(), text.begin(), text.end());
++    if (p->bytes_.size() > std::numeric_limits<std::uint32_t>::max())
++      throw std::length_error("language policy vocabulary is too large");
++    p->offsets_[t + 1] = static_cast<std::uint32_t>(p->bytes_.size());
++    if (!text.empty()) {
++      const auto b0 = static_cast<std::uint8_t>(text.front());
++      if (b0 >= 0x80U && b0 < 0xC0U)
++        continuation.push_back(t);
++    }
++  }
++  const auto token_bytes = [&](std::uint32_t t) {
++    return std::span<const std::uint8_t>(p->bytes_)
++        .subspan(p->offsets_[t], p->offsets_[t + 1] - p->offsets_[t]);
++  };
++
++  // A partial character is closable when some continuation token leads from
++  // it to a root or to another closable partial character.
++  std::vector<std::uint8_t> closable(states, 0);
++  std::fill_n(closable.begin(), nr, 1);
++  for (bool changed = true; changed;) {
++    changed = false;
++    for (std::size_t s = nr; s < states; ++s) {
++      if (closable[s])
++        continue;
++      for (const auto t : continuation) {
++        const auto next = p->StepBytes(static_cast<State>(s), token_bytes(t));
++        if (next != kInvalid && closable[next]) {
++          closable[s] = 1;
++          changed = true;
++          break;
++        }
++      }
++    }
++  }
++
++  const std::size_t words = (std::size_t{vocab_size} + 31U) / 32U;
++  p->bitmasks_.reserve(states);
++  for (std::size_t s = 0; s < states; ++s) {
++    auto mask = std::make_shared<TokenBitmask>();
++    mask->words.assign(words, 0U);
++    const auto state = static_cast<State>(s);
++    const auto admit = [&](std::uint32_t t) {
++      const auto bytes = token_bytes(t);
++      if (bytes.empty())
++        return;
++      const auto next = p->StepBytes(state, bytes);
++      if (next != kInvalid && closable[next])
++        mask->words[t >> 5U] |= 1U << (t & 31U);
++    };
++    if (s < nr) {
++      for (std::uint32_t t = 0; t < vocab_size; ++t)
++        admit(t);
++    } else if (closable[s]) {
++      for (const auto t : continuation)
++        admit(t);
++    }
++    std::size_t allowed = 0;
++    for (const auto word : mask->words)
++      allowed += static_cast<std::size_t>(__builtin_popcount(word));
++    if (s < nr && allowed == 0)
++      throw std::logic_error("language policy root admits no token");
++    mask->restricts = allowed != vocab_size;
++    p->bitmasks_.push_back(std::move(mask));
++  }
++  p->byte_masks_.resize(states);
++  return p;
++}
++
++}  // namespace gufo::sampling
+diff --git a/src/runtime/sampling/lang_policy.hpp b/src/runtime/sampling/lang_policy.hpp
+new file mode 100644
+index 00000000..f98ba2b1
+--- /dev/null
++++ b/src/runtime/sampling/lang_policy.hpp
+@@ -0,0 +1,112 @@
++#ifndef GUFO_RUNTIME_SAMPLING_LANG_POLICY_HPP_
++#define GUFO_RUNTIME_SAMPLING_LANG_POLICY_HPP_
++
++#include <array>
++#include <cstddef>
++#include <cstdint>
++#include <functional>
++#include <memory>
++#include <mutex>
++#include <span>
++#include <string>
++#include <string_view>
++#include <vector>
++
++#include "src/runtime/constraint/json_constraint.hpp"
++
++namespace gufo::sampling {
++
++/// An opt-in output script policy: the UTF-8 byte-level DFA of
++/// qwen4-35B-lang-output (native/qwen4_policy.hpp, UCD 17.0 profiles) as a
++/// sampling mask.
++///
++/// Tokens are byte strings and may begin or end inside a UTF-8 character.
++/// A state is either a root, between characters (root 1 follows a base
++/// character, so a combining mark may follow it; roots 2 and 3 follow kana or
++/// Cyrillic bases in profiles that need them), or a partial character. A
++/// token is allowed in a state when every character it completes belongs to
++/// the profile and the state it leaves can still be completed. Stop and other
++/// special tokens are allowed only between characters.
++///
++/// The policy only prunes: the request's distribution is renormalized over
++/// the allowed tokens. A speculative target therefore verifies drafts against
++/// the same masked distribution as ordinary decoding, and drafts it would
++/// refuse may be refitted before verification (FitDflash2Block).
++class LanguagePolicy {
++public:
++  using State = std::uint16_t;
++  static constexpr State kInvalid = 0xFFFF;
++
++  /// Profile names: ko, en, de, fr, es, pl, vi, sr-Latn, ru, uk, sr-Cyrl,
++  /// ru-strict-script, ja, zh-Hans, zh-Hant (qwen4-35B-lang-output's UCD
++  /// profiles) and ko-strict (Hangul, ASCII and Common punctuation, digits,
++  /// symbols and emoji only).
++  [[nodiscard]] static bool KnownProfile(std::string_view profile) noexcept;
++  [[nodiscard]] static std::string ProfileList();
++  /// The server default from GUFO_LANG_POLICY: a profile name, "off" or empty
++  /// (unset), read once.
++  [[nodiscard]] static const std::string& DefaultProfile();
++
++  /// Compiles `profile` for a vocabulary whose token `i` writes `piece(i)`.
++  /// Throws std::invalid_argument for an unknown profile.
++  [[nodiscard]] static std::shared_ptr<const LanguagePolicy> Compile(
++      std::string_view profile, std::uint32_t vocab_size,
++      const std::function<std::string(std::uint32_t)>& piece);
++
++  [[nodiscard]] const std::string& profile() const noexcept {
++    return profile_;
++  }
++  [[nodiscard]] std::uint32_t vocab_size() const noexcept {
++    return vocab_size_;
++  }
++  [[nodiscard]] std::size_t state_count() const noexcept {
++    return bitmasks_.size();
++  }
++  [[nodiscard]] std::size_t root_count() const noexcept { return roots_; }
++  [[nodiscard]] static constexpr State Start() noexcept { return 0; }
++
++  [[nodiscard]] bool Allows(State state, std::uint32_t token) const noexcept {
++    if (state >= bitmasks_.size() || token >= vocab_size_)
++      return false;
++    return ((bitmasks_[state]->words[token >> 5U] >> (token & 31U)) & 1U) != 0;
++  }
++  /// The state after `token`. A token the state does not allow (a forced
++  /// reasoning end, say) restarts tracking at Start().
++  [[nodiscard]] State Advance(State state, std::uint32_t token) const noexcept;
++  /// Whether `state` refuses any token.
++  [[nodiscard]] bool Restricts(State state) const noexcept {
++    return state < bitmasks_.size() && bitmasks_[state]->restricts;
++  }
++  /// The packed mask of `state` (bit t % 32 of word t / 32 admits token t).
++  [[nodiscard]] const std::shared_ptr<const TokenBitmask>& Bitmask(
++      State state) const;
++  /// The same mask one byte per token, built on first use.
++  [[nodiscard]] std::shared_ptr<const std::vector<std::uint8_t>> ByteMask(
++      State state) const;
++  [[nodiscard]] std::size_t AllowedCount(State state) const;
++  /// Host bytes held by the compiled masks and token bytes.
++  [[nodiscard]] std::size_t ResidentBytes() const noexcept;
++
++private:
++  LanguagePolicy() = default;
++  [[nodiscard]] State Step(State state, std::uint8_t byte) const noexcept;
++  [[nodiscard]] State StepBytes(State state,
++                                std::span<const std::uint8_t> bytes) const
++      noexcept;
++
++  std::string profile_;
++  std::uint32_t vocab_size_{0};
++  std::uint16_t roots_{2};
++  std::vector<std::array<State, 256>> root_trans_;
++  std::vector<std::array<State, 64>> mid_trans_;
++  std::vector<std::uint32_t> offsets_;
++  std::vector<std::uint8_t> bytes_;
++  std::vector<std::shared_ptr<const TokenBitmask>> bitmasks_;
++  mutable std::mutex byte_mutex_;
++  mutable std::vector<std::shared_ptr<const std::vector<std::uint8_t>>>
++      byte_masks_;
++};
++
++}  // namespace gufo::sampling
++
++#endif
+diff --git a/src/runtime/sampling/lang_policy_tables.inc b/src/runtime/sampling/lang_policy_tables.inc
+new file mode 100644
+index 00000000..49cf90b3
+--- /dev/null
++++ b/src/runtime/sampling/lang_policy_tables.inc
+@@ -0,0 +1,1469 @@
++// Generated by qwen4-35b-lang-output-amd gufo/tools/gen_lang_policy_tables.py
++// from qwen4_lang_policy.ucd (UCD-17.0.0, sha256 8b8c633595741bfa859cf4ac655d26c4ddbe15c44b2d144cd77362cb9b1515fc). Do not edit.
++// Unicode Character Database: Unicode License v3 (https://www.unicode.org/license.txt).
++// Each entry is (first codepoint << 8) | class; a run ends where the next begins.
++// Classes: 0 forbidden, 1 neutral, 2 base, 3 kana base, 4 cyrillic base,
++// 5 combining mark, 6 kana combining mark, 7 cyrillic combining mark.
++
++inline constexpr std::uint32_t kKoRuns[] = {
++    0x00000000u, 0x00000901u, 0x00000b00u, 0x00000d01u, 0x00000e00u,
++    0x00002001u, 0x00002402u, 0x00002501u, 0x00002b02u, 0x00002c01u,
++    0x00003002u, 0x00003a01u, 0x00003c02u, 0x00003f01u, 0x00004102u,
++    0x00005b01u, 0x00005e02u, 0x00005f01u, 0x00006002u, 0x00007b01u,
++    0x00007c02u, 0x00007d01u, 0x00007e02u, 0x00007f00u, 0x0000a001u,
++    0x0000a202u, 0x0000a701u, 0x0000a802u, 0x0000ab01u, 0x0000ac02u,
++    0x0000ad00u, 0x0000ae02u, 0x0000b601u, 0x0000b802u, 0x0000bb01u,
++    0x0000bc02u, 0x0000bf01u, 0x0000c002u, 0x0002ea00u, 0x0002ec02u,
++    0x00030005u, 0x00034200u, 0x00034305u, 0x00034500u, 0x00034605u,
++    0x00037000u, 0x00037e01u, 0x00037f00u, 0x00038502u, 0x00038600u,
++    0x00038701u, 0x00038800u, 0x00039402u, 0x00039500u, 0x0003a302u,
++    0x0003a400u, 0x0003a902u, 0x0003aa00u, 0x0003bc02u, 0x0003bd00u,
++    0x0003c002u, 0x0003c100u, 0x00048505u, 0x00048700u, 0x00095105u,
++    0x00095500u, 0x000e3f02u, 0x000e4000u, 0x000fd502u, 0x000fd900u,
++    0x0010fb01u, 0x0010fc00u, 0x00110002u, 0x00120000u, 0x001ab005u,
++    0x001ade00u, 0x001ae005u, 0x001aec00u, 0x001d0002u, 0x001d2600u,
++    0x001d2c02u, 0x001d5d00u, 0x001d6202u, 0x001d6600u, 0x001d6b02u,
++    0x001d7800u, 0x001d7902u, 0x001dbf00u, 0x001dc205u, 0x001dfa00u,
++    0x001dfb05u, 0x001e0002u, 0x001f0000u, 0x00200001u, 0x00200b00u,
++    0x00200d05u, 0x00200e00u, 0x00201001u, 0x00202a00u, 0x00202f01u,
++    0x00204402u, 0x00204501u, 0x00204f00u, 0x00205001u, 0x00205202u,
++    0x00205301u, 0x00205a00u, 0x00205b01u, 0x00205d00u, 0x00205e01u,
++    0x00206000u, 0x00207002u, 0x00207200u, 0x00207402u, 0x00207d01u,
++    0x00207f02u, 0x00208d01u, 0x00208f00u, 0x00209002u, 0x00209d00u,
++    0x0020a002u, 0x0020c200u, 0x0020d005u, 0x0020f100u, 0x00210002u,
++    0x00218c00u, 0x00219002u, 0x00230801u, 0x00230c02u, 0x00232901u,
++    0x00232b02u, 0x00242a00u, 0x00244002u, 0x00244b00u, 0x00246002u,
++    0x00276801u, 0x00277602u, 0x0027c501u, 0x0027c702u, 0x0027e601u,
++    0x0027f002u, 0x00280000u, 0x00290002u, 0x00298301u, 0x00299902u,
++    0x0029d801u, 0x0029dc02u, 0x0029fc01u, 0x0029fe02u, 0x002b7400u,
++    0x002b7602u, 0x002c0000u, 0x002c6002u, 0x002c8000u, 0x002e0001u,
++    0x002e2f02u, 0x002e3000u, 0x002e3201u, 0x002e3c00u, 0x002e3d01u,
++    0x002e4100u, 0x002e4201u, 0x002e4300u, 0x002e4401u, 0x002e5002u,
++    0x002e5201u, 0x002e5e00u, 0x00300001u, 0x00300402u, 0x00300500u,
++    0x00300801u, 0x00301202u, 0x00301401u, 0x00302002u, 0x00302100u,
++    0x00302e05u, 0x00303001u, 0x00303100u, 0x00303602u, 0x00303800u,
++    0x00303d01u, 0x00303e00u, 0x0030a001u, 0x0030a100u, 0x0030fb01u,
++    0x0030fc00u, 0x00313102u, 0x00318f00u, 0x00320002u, 0x00321f00u,
++    0x00324802u, 0x00328000u, 0x0032b102u, 0x0032c000u, 0x0032cc02u,
++    0x0032d000u, 0x00337102u, 0x00337b00u, 0x00338002u, 0x0033e000u,
++    0x0033ff02u, 0x00340000u, 0x004dc002u, 0x004e0000u, 0x00a70002u,
++    0x00a7dd00u, 0x00a7f102u, 0x00a80000u, 0x00a92e01u, 0x00a92f00u,
++    0x00a96002u, 0x00a97d00u, 0x00ab3002u, 0x00ab6500u, 0x00ab6602u,
++    0x00ab6c00u, 0x00ac0002u, 0x00d7a400u, 0x00d7b002u, 0x00d7c700u,
++    0x00d7cb02u, 0x00d7fc00u, 0x00fb0002u, 0x00fb0700u, 0x00fe0005u,
++    0x00fe1001u, 0x00fe1a00u, 0x00fe2005u, 0x00fe2e00u, 0x00fe3001u,
++    0x00fe5300u, 0x00fe5401u, 0x00fe6202u, 0x00fe6301u, 0x00fe6402u,
++    0x00fe6700u, 0x00fe6801u, 0x00fe6902u, 0x00fe6a01u, 0x00fe6c00u,
++    0x00ff0101u, 0x00ff0402u, 0x00ff0501u, 0x00ff0b02u, 0x00ff0c01u,
++    0x00ff1002u, 0x00ff1a01u, 0x00ff1c02u, 0x00ff1f01u, 0x00ff2102u,
++    0x00ff3b01u, 0x00ff3e02u, 0x00ff3f01u, 0x00ff4002u, 0x00ff5b01u,
++    0x00ff5c02u, 0x00ff5d01u, 0x00ff5e02u, 0x00ff5f01u, 0x00ff6600u,
++    0x00ffa002u, 0x00ffbf00u, 0x00ffc202u, 0x00ffc800u, 0x00ffca02u,
++    0x00ffd000u, 0x00ffd202u, 0x00ffd800u, 0x00ffda02u, 0x00ffdd00u,
++    0x00ffe002u, 0x00ffe700u, 0x00ffe802u, 0x00ffef00u, 0x00fffc02u,
++    0x00fffd00u, 0x01019002u, 0x01019d00u, 0x0101d002u, 0x0101fd05u,
++    0x0101fe00u, 0x01078002u, 0x01078600u, 0x01078702u, 0x0107b100u,
++    0x0107b202u, 0x0107bb00u, 0x01cc0002u, 0x01ccfd00u, 0x01cd0002u,
++    0x01ceb400u, 0x01ceba02u, 0x01ced100u, 0x01cee002u, 0x01cef100u,
++    0x01cf0005u, 0x01cf2e00u, 0x01cf3005u, 0x01cf4700u, 0x01cf5002u,
++    0x01cfc400u, 0x01d00002u, 0x01d0f600u, 0x01d10002u, 0x01d12700u,
++    0x01d12902u, 0x01d16505u, 0x01d16a02u, 0x01d16d05u, 0x01d17300u,
++    0x01d17b05u, 0x01d18302u, 0x01d18505u, 0x01d18c02u, 0x01d1aa05u,
++    0x01d1ae02u, 0x01d1eb00u, 0x01d2c002u, 0x01d2d400u, 0x01d2e002u,
++    0x01d2f400u, 0x01d30002u, 0x01d35700u, 0x01d37202u, 0x01d37900u,
++    0x01d40002u, 0x01d45500u, 0x01d45602u, 0x01d49d00u, 0x01d49e02u,
++    0x01d4a000u, 0x01d4a202u, 0x01d4a300u, 0x01d4a502u, 0x01d4a700u,
++    0x01d4a902u, 0x01d4ad00u, 0x01d4ae02u, 0x01d4ba00u, 0x01d4bb02u,
++    0x01d4bc00u, 0x01d4bd02u, 0x01d4c400u, 0x01d4c502u, 0x01d50600u,
++    0x01d50702u, 0x01d50b00u, 0x01d50d02u, 0x01d51500u, 0x01d51602u,
++    0x01d51d00u, 0x01d51e02u, 0x01d53a00u, 0x01d53b02u, 0x01d53f00u,
++    0x01d54002u, 0x01d54500u, 0x01d54602u, 0x01d54700u, 0x01d54a02u,
++    0x01d55100u, 0x01d55202u, 0x01d6a600u, 0x01d6a802u, 0x01d7cc00u,
++    0x01d7ce02u, 0x01d80000u, 0x01df0002u, 0x01df1f00u, 0x01df2502u,
++    0x01df2b00u, 0x01ec7102u, 0x01ecb500u, 0x01ed0102u, 0x01ed3e00u,
++    0x01f00002u, 0x01f02c00u, 0x01f03002u, 0x01f09400u, 0x01f0a002u,
++    0x01f0af00u, 0x01f0b102u, 0x01f0c000u, 0x01f0c102u, 0x01f0d000u,
++    0x01f0d102u, 0x01f0f600u, 0x01f10002u, 0x01f1ae00u, 0x01f1e602u,
++    0x01f20000u, 0x01f20102u, 0x01f20300u, 0x01f21002u, 0x01f23c00u,
++    0x01f24002u, 0x01f24900u, 0x01f26002u, 0x01f26600u, 0x01f30002u,
++    0x01f6d900u, 0x01f6dc02u, 0x01f6ed00u, 0x01f6f002u, 0x01f6fd00u,
++    0x01f70002u, 0x01f7da00u, 0x01f7e002u, 0x01f7ec00u, 0x01f7f002u,
++    0x01f7f100u, 0x01f80002u, 0x01f80c00u, 0x01f81002u, 0x01f84800u,
++    0x01f85002u, 0x01f85a00u, 0x01f86002u, 0x01f88800u, 0x01f89002u,
++    0x01f8ae00u, 0x01f8b002u, 0x01f8bc00u, 0x01f8c002u, 0x01f8c200u,
++    0x01f8d002u, 0x01f8d900u, 0x01f90002u, 0x01fa5800u, 0x01fa6002u,
++    0x01fa6e00u, 0x01fa7002u, 0x01fa7d00u, 0x01fa8002u, 0x01fa8b00u,
++    0x01fa8e02u, 0x01fac700u, 0x01fac802u, 0x01fac900u, 0x01facd02u,
++    0x01fadd00u, 0x01fadf02u, 0x01faeb00u, 0x01faef02u, 0x01faf900u,
++    0x01fb0002u, 0x01fb9300u, 0x01fb9402u, 0x01fbfb00u, 0x0e010005u,
++    0x0e01f000u,
++};
++inline constexpr std::uint32_t kEnRuns[] = {
++    0x00000000u, 0x00000901u, 0x00000b00u, 0x00000d01u, 0x00000e00u,
++    0x00002001u, 0x00002402u, 0x00002501u, 0x00002b02u, 0x00002c01u,
++    0x00003002u, 0x00003a01u, 0x00003c02u, 0x00003f01u, 0x00004102u,
++    0x00005b01u, 0x00005e02u, 0x00005f01u, 0x00006002u, 0x00007b01u,
++    0x00007c02u, 0x00007d01u, 0x00007e02u, 0x00007f00u, 0x0000a001u,
++    0x0000a202u, 0x0000a701u, 0x0000a802u, 0x0000ab01u, 0x0000ac02u,
++    0x0000ad00u, 0x0000ae02u, 0x0000b601u, 0x0000b802u, 0x0000bb01u,
++    0x0000bc02u, 0x0000bf01u, 0x0000c002u, 0x0002ea00u, 0x0002ec02u,
++    0x00030005u, 0x00034200u, 0x00034305u, 0x00034500u, 0x00034605u,
++    0x00037000u, 0x00037e01u, 0x00037f00u, 0x00038502u, 0x00038600u,
++    0x00038701u, 0x00038800u, 0x00039402u, 0x00039500u, 0x0003a302u,
++    0x0003a400u, 0x0003a902u, 0x0003aa00u, 0x0003bc02u, 0x0003bd00u,
++    0x0003c002u, 0x0003c100u, 0x00048505u, 0x00048700u, 0x00095105u,
++    0x00095500u, 0x000e3f02u, 0x000e4000u, 0x000fd502u, 0x000fd900u,
++    0x0010fb01u, 0x0010fc00u, 0x001ab005u, 0x001ade00u, 0x001ae005u,
++    0x001aec00u, 0x001d0002u, 0x001d2600u, 0x001d2c02u, 0x001d5d00u,
++    0x001d6202u, 0x001d6600u, 0x001d6b02u, 0x001d7800u, 0x001d7902u,
++    0x001dbf00u, 0x001dc205u, 0x001dfa00u, 0x001dfb05u, 0x001e0002u,
++    0x001f0000u, 0x00200001u, 0x00200b00u, 0x00200d05u, 0x00200e00u,
++    0x00201001u, 0x00202a00u, 0x00202f01u, 0x00204402u, 0x00204501u,
++    0x00204f00u, 0x00205001u, 0x00205202u, 0x00205301u, 0x00205a00u,
++    0x00205b01u, 0x00205d00u, 0x00205e01u, 0x00206000u, 0x00207002u,
++    0x00207200u, 0x00207402u, 0x00207d01u, 0x00207f02u, 0x00208d01u,
++    0x00208f00u, 0x00209002u, 0x00209d00u, 0x0020a002u, 0x0020c200u,
++    0x0020d005u, 0x0020f100u, 0x00210002u, 0x00218c00u, 0x00219002u,
++    0x00230801u, 0x00230c02u, 0x00232901u, 0x00232b02u, 0x00242a00u,
++    0x00244002u, 0x00244b00u, 0x00246002u, 0x00276801u, 0x00277602u,
++    0x0027c501u, 0x0027c702u, 0x0027e601u, 0x0027f002u, 0x00280000u,
++    0x00290002u, 0x00298301u, 0x00299902u, 0x0029d801u, 0x0029dc02u,
++    0x0029fc01u, 0x0029fe02u, 0x002b7400u, 0x002b7602u, 0x002c0000u,
++    0x002c6002u, 0x002c8000u, 0x002e0001u, 0x002e2f02u, 0x002e3000u,
++    0x002e3201u, 0x002e3c00u, 0x002e3d01u, 0x002e4100u, 0x002e4201u,
++    0x002e4300u, 0x002e4401u, 0x002e5002u, 0x002e5201u, 0x002e5e00u,
++    0x00300001u, 0x00300100u, 0x00300402u, 0x00300500u, 0x00301202u,
++    0x00301300u, 0x00302002u, 0x00302100u, 0x00303602u, 0x00303700u,
++    0x00324802u, 0x00326000u, 0x00327f02u, 0x00328000u, 0x0032b102u,
++    0x0032c000u, 0x0032cc02u, 0x0032d000u, 0x00337102u, 0x00337b00u,
++    0x00338002u, 0x0033e000u, 0x0033ff02u, 0x00340000u, 0x004dc002u,
++    0x004e0000u, 0x00a70002u, 0x00a7dd00u, 0x00a7f102u, 0x00a80000u,
++    0x00a92e01u, 0x00a92f00u, 0x00ab3002u, 0x00ab6500u, 0x00ab6602u,
++    0x00ab6c00u, 0x00fb0002u, 0x00fb0700u, 0x00fe0005u, 0x00fe1001u,
++    0x00fe1a00u, 0x00fe2005u, 0x00fe2e00u, 0x00fe3001u, 0x00fe4500u,
++    0x00fe4701u, 0x00fe5300u, 0x00fe5401u, 0x00fe6202u, 0x00fe6301u,
++    0x00fe6402u, 0x00fe6700u, 0x00fe6801u, 0x00fe6902u, 0x00fe6a01u,
++    0x00fe6c00u, 0x00ff0101u, 0x00ff0402u, 0x00ff0501u, 0x00ff0b02u,
++    0x00ff0c01u, 0x00ff1002u, 0x00ff1a01u, 0x00ff1c02u, 0x00ff1f01u,
++    0x00ff2102u, 0x00ff3b01u, 0x00ff3e02u, 0x00ff3f01u, 0x00ff4002u,
++    0x00ff5b01u, 0x00ff5c02u, 0x00ff5d01u, 0x00ff5e02u, 0x00ff5f01u,
++    0x00ff6100u, 0x00ffe002u, 0x00ffe700u, 0x00ffe802u, 0x00ffef00u,
++    0x00fffc02u, 0x00fffd00u, 0x01019002u, 0x01019d00u, 0x0101d002u,
++    0x0101fd05u, 0x0101fe00u, 0x01078002u, 0x01078600u, 0x01078702u,
++    0x0107b100u, 0x0107b202u, 0x0107bb00u, 0x01cc0002u, 0x01ccfd00u,
++    0x01cd0002u, 0x01ceb400u, 0x01ceba02u, 0x01ced100u, 0x01cee002u,
++    0x01cef100u, 0x01cf0005u, 0x01cf2e00u, 0x01cf3005u, 0x01cf4700u,
++    0x01cf5002u, 0x01cfc400u, 0x01d00002u, 0x01d0f600u, 0x01d10002u,
++    0x01d12700u, 0x01d12902u, 0x01d16505u, 0x01d16a02u, 0x01d16d05u,
++    0x01d17300u, 0x01d17b05u, 0x01d18302u, 0x01d18505u, 0x01d18c02u,
++    0x01d1aa05u, 0x01d1ae02u, 0x01d1eb00u, 0x01d2c002u, 0x01d2d400u,
++    0x01d2e002u, 0x01d2f400u, 0x01d30002u, 0x01d35700u, 0x01d37202u,
++    0x01d37900u, 0x01d40002u, 0x01d45500u, 0x01d45602u, 0x01d49d00u,
++    0x01d49e02u, 0x01d4a000u, 0x01d4a202u, 0x01d4a300u, 0x01d4a502u,
++    0x01d4a700u, 0x01d4a902u, 0x01d4ad00u, 0x01d4ae02u, 0x01d4ba00u,
++    0x01d4bb02u, 0x01d4bc00u, 0x01d4bd02u, 0x01d4c400u, 0x01d4c502u,
++    0x01d50600u, 0x01d50702u, 0x01d50b00u, 0x01d50d02u, 0x01d51500u,
++    0x01d51602u, 0x01d51d00u, 0x01d51e02u, 0x01d53a00u, 0x01d53b02u,
++    0x01d53f00u, 0x01d54002u, 0x01d54500u, 0x01d54602u, 0x01d54700u,
++    0x01d54a02u, 0x01d55100u, 0x01d55202u, 0x01d6a600u, 0x01d6a802u,
++    0x01d7cc00u, 0x01d7ce02u, 0x01d80000u, 0x01df0002u, 0x01df1f00u,
++    0x01df2502u, 0x01df2b00u, 0x01ec7102u, 0x01ecb500u, 0x01ed0102u,
++    0x01ed3e00u, 0x01f00002u, 0x01f02c00u, 0x01f03002u, 0x01f09400u,
++    0x01f0a002u, 0x01f0af00u, 0x01f0b102u, 0x01f0c000u, 0x01f0c102u,
++    0x01f0d000u, 0x01f0d102u, 0x01f0f600u, 0x01f10002u, 0x01f1ae00u,
++    0x01f1e602u, 0x01f20000u, 0x01f20102u, 0x01f20300u, 0x01f21002u,
++    0x01f23c00u, 0x01f24002u, 0x01f24900u, 0x01f26002u, 0x01f26600u,
++    0x01f30002u, 0x01f6d900u, 0x01f6dc02u, 0x01f6ed00u, 0x01f6f002u,
++    0x01f6fd00u, 0x01f70002u, 0x01f7da00u, 0x01f7e002u, 0x01f7ec00u,
++    0x01f7f002u, 0x01f7f100u, 0x01f80002u, 0x01f80c00u, 0x01f81002u,
++    0x01f84800u, 0x01f85002u, 0x01f85a00u, 0x01f86002u, 0x01f88800u,
++    0x01f89002u, 0x01f8ae00u, 0x01f8b002u, 0x01f8bc00u, 0x01f8c002u,
++    0x01f8c200u, 0x01f8d002u, 0x01f8d900u, 0x01f90002u, 0x01fa5800u,
++    0x01fa6002u, 0x01fa6e00u, 0x01fa7002u, 0x01fa7d00u, 0x01fa8002u,
++    0x01fa8b00u, 0x01fa8e02u, 0x01fac700u, 0x01fac802u, 0x01fac900u,
++    0x01facd02u, 0x01fadd00u, 0x01fadf02u, 0x01faeb00u, 0x01faef02u,
++    0x01faf900u, 0x01fb0002u, 0x01fb9300u, 0x01fb9402u, 0x01fbfb00u,
++    0x0e010005u, 0x0e01f000u,
++};
++inline constexpr std::uint32_t kDeRuns[] = {
++    0x00000000u, 0x00000901u, 0x00000b00u, 0x00000d01u, 0x00000e00u,
++    0x00002001u, 0x00002402u, 0x00002501u, 0x00002b02u, 0x00002c01u,
++    0x00003002u, 0x00003a01u, 0x00003c02u, 0x00003f01u, 0x00004102u,
++    0x00005b01u, 0x00005e02u, 0x00005f01u, 0x00006002u, 0x00007b01u,
++    0x00007c02u, 0x00007d01u, 0x00007e02u, 0x00007f00u, 0x0000a001u,
++    0x0000a202u, 0x0000a701u, 0x0000a802u, 0x0000ab01u, 0x0000ac02u,
++    0x0000ad00u, 0x0000ae02u, 0x0000b601u, 0x0000b802u, 0x0000bb01u,
++    0x0000bc02u, 0x0000bf01u, 0x0000c002u, 0x0002ea00u, 0x0002ec02u,
++    0x00030005u, 0x00034200u, 0x00034305u, 0x00034500u, 0x00034605u,
++    0x00037000u, 0x00037e01u, 0x00037f00u, 0x00038502u, 0x00038600u,
++    0x00038701u, 0x00038800u, 0x00039402u, 0x00039500u, 0x0003a302u,
++    0x0003a400u, 0x0003a902u, 0x0003aa00u, 0x0003bc02u, 0x0003bd00u,
++    0x0003c002u, 0x0003c100u, 0x00048505u, 0x00048700u, 0x00095105u,
++    0x00095500u, 0x000e3f02u, 0x000e4000u, 0x000fd502u, 0x000fd900u,
++    0x0010fb01u, 0x0010fc00u, 0x001ab005u, 0x001ade00u, 0x001ae005u,
++    0x001aec00u, 0x001d0002u, 0x001d2600u, 0x001d2c02u, 0x001d5d00u,
++    0x001d6202u, 0x001d6600u, 0x001d6b02u, 0x001d7800u, 0x001d7902u,
++    0x001dbf00u, 0x001dc205u, 0x001dfa00u, 0x001dfb05u, 0x001e0002u,
++    0x001f0000u, 0x00200001u, 0x00200b00u, 0x00200d05u, 0x00200e00u,
++    0x00201001u, 0x00202a00u, 0x00202f01u, 0x00204402u, 0x00204501u,
++    0x00204f00u, 0x00205001u, 0x00205202u, 0x00205301u, 0x00205a00u,
++    0x00205b01u, 0x00205d00u, 0x00205e01u, 0x00206000u, 0x00207002u,
++    0x00207200u, 0x00207402u, 0x00207d01u, 0x00207f02u, 0x00208d01u,
++    0x00208f00u, 0x00209002u, 0x00209d00u, 0x0020a002u, 0x0020c200u,
++    0x0020d005u, 0x0020f100u, 0x00210002u, 0x00218c00u, 0x00219002u,
++    0x00230801u, 0x00230c02u, 0x00232901u, 0x00232b02u, 0x00242a00u,
++    0x00244002u, 0x00244b00u, 0x00246002u, 0x00276801u, 0x00277602u,
++    0x0027c501u, 0x0027c702u, 0x0027e601u, 0x0027f002u, 0x00280000u,
++    0x00290002u, 0x00298301u, 0x00299902u, 0x0029d801u, 0x0029dc02u,
++    0x0029fc01u, 0x0029fe02u, 0x002b7400u, 0x002b7602u, 0x002c0000u,
++    0x002c6002u, 0x002c8000u, 0x002e0001u, 0x002e2f02u, 0x002e3000u,
++    0x002e3201u, 0x002e3c00u, 0x002e3d01u, 0x002e4100u, 0x002e4201u,
++    0x002e4300u, 0x002e4401u, 0x002e5002u, 0x002e5201u, 0x002e5e00u,
++    0x00300001u, 0x00300100u, 0x00300402u, 0x00300500u, 0x00301202u,
++    0x00301300u, 0x00302002u, 0x00302100u, 0x00303602u, 0x00303700u,
++    0x00324802u, 0x00326000u, 0x00327f02u, 0x00328000u, 0x0032b102u,
++    0x0032c000u, 0x0032cc02u, 0x0032d000u, 0x00337102u, 0x00337b00u,
++    0x00338002u, 0x0033e000u, 0x0033ff02u, 0x00340000u, 0x004dc002u,
++    0x004e0000u, 0x00a70002u, 0x00a7dd00u, 0x00a7f102u, 0x00a80000u,
++    0x00a92e01u, 0x00a92f00u, 0x00ab3002u, 0x00ab6500u, 0x00ab6602u,
++    0x00ab6c00u, 0x00fb0002u, 0x00fb0700u, 0x00fe0005u, 0x00fe1001u,
++    0x00fe1a00u, 0x00fe2005u, 0x00fe2e00u, 0x00fe3001u, 0x00fe4500u,
++    0x00fe4701u, 0x00fe5300u, 0x00fe5401u, 0x00fe6202u, 0x00fe6301u,
++    0x00fe6402u, 0x00fe6700u, 0x00fe6801u, 0x00fe6902u, 0x00fe6a01u,
++    0x00fe6c00u, 0x00ff0101u, 0x00ff0402u, 0x00ff0501u, 0x00ff0b02u,
++    0x00ff0c01u, 0x00ff1002u, 0x00ff1a01u, 0x00ff1c02u, 0x00ff1f01u,
++    0x00ff2102u, 0x00ff3b01u, 0x00ff3e02u, 0x00ff3f01u, 0x00ff4002u,
++    0x00ff5b01u, 0x00ff5c02u, 0x00ff5d01u, 0x00ff5e02u, 0x00ff5f01u,
++    0x00ff6100u, 0x00ffe002u, 0x00ffe700u, 0x00ffe802u, 0x00ffef00u,
++    0x00fffc02u, 0x00fffd00u, 0x01019002u, 0x01019d00u, 0x0101d002u,
++    0x0101fd05u, 0x0101fe00u, 0x01078002u, 0x01078600u, 0x01078702u,
++    0x0107b100u, 0x0107b202u, 0x0107bb00u, 0x01cc0002u, 0x01ccfd00u,
++    0x01cd0002u, 0x01ceb400u, 0x01ceba02u, 0x01ced100u, 0x01cee002u,
++    0x01cef100u, 0x01cf0005u, 0x01cf2e00u, 0x01cf3005u, 0x01cf4700u,
++    0x01cf5002u, 0x01cfc400u, 0x01d00002u, 0x01d0f600u, 0x01d10002u,
++    0x01d12700u, 0x01d12902u, 0x01d16505u, 0x01d16a02u, 0x01d16d05u,
++    0x01d17300u, 0x01d17b05u, 0x01d18302u, 0x01d18505u, 0x01d18c02u,
++    0x01d1aa05u, 0x01d1ae02u, 0x01d1eb00u, 0x01d2c002u, 0x01d2d400u,
++    0x01d2e002u, 0x01d2f400u, 0x01d30002u, 0x01d35700u, 0x01d37202u,
++    0x01d37900u, 0x01d40002u, 0x01d45500u, 0x01d45602u, 0x01d49d00u,
++    0x01d49e02u, 0x01d4a000u, 0x01d4a202u, 0x01d4a300u, 0x01d4a502u,
++    0x01d4a700u, 0x01d4a902u, 0x01d4ad00u, 0x01d4ae02u, 0x01d4ba00u,
++    0x01d4bb02u, 0x01d4bc00u, 0x01d4bd02u, 0x01d4c400u, 0x01d4c502u,
++    0x01d50600u, 0x01d50702u, 0x01d50b00u, 0x01d50d02u, 0x01d51500u,
++    0x01d51602u, 0x01d51d00u, 0x01d51e02u, 0x01d53a00u, 0x01d53b02u,
++    0x01d53f00u, 0x01d54002u, 0x01d54500u, 0x01d54602u, 0x01d54700u,
++    0x01d54a02u, 0x01d55100u, 0x01d55202u, 0x01d6a600u, 0x01d6a802u,
++    0x01d7cc00u, 0x01d7ce02u, 0x01d80000u, 0x01df0002u, 0x01df1f00u,
++    0x01df2502u, 0x01df2b00u, 0x01ec7102u, 0x01ecb500u, 0x01ed0102u,
++    0x01ed3e00u, 0x01f00002u, 0x01f02c00u, 0x01f03002u, 0x01f09400u,
++    0x01f0a002u, 0x01f0af00u, 0x01f0b102u, 0x01f0c000u, 0x01f0c102u,
++    0x01f0d000u, 0x01f0d102u, 0x01f0f600u, 0x01f10002u, 0x01f1ae00u,
++    0x01f1e602u, 0x01f20000u, 0x01f20102u, 0x01f20300u, 0x01f21002u,
++    0x01f23c00u, 0x01f24002u, 0x01f24900u, 0x01f26002u, 0x01f26600u,
++    0x01f30002u, 0x01f6d900u, 0x01f6dc02u, 0x01f6ed00u, 0x01f6f002u,
++    0x01f6fd00u, 0x01f70002u, 0x01f7da00u, 0x01f7e002u, 0x01f7ec00u,
++    0x01f7f002u, 0x01f7f100u, 0x01f80002u, 0x01f80c00u, 0x01f81002u,
++    0x01f84800u, 0x01f85002u, 0x01f85a00u, 0x01f86002u, 0x01f88800u,
++    0x01f89002u, 0x01f8ae00u, 0x01f8b002u, 0x01f8bc00u, 0x01f8c002u,
++    0x01f8c200u, 0x01f8d002u, 0x01f8d900u, 0x01f90002u, 0x01fa5800u,
++    0x01fa6002u, 0x01fa6e00u, 0x01fa7002u, 0x01fa7d00u, 0x01fa8002u,
++    0x01fa8b00u, 0x01fa8e02u, 0x01fac700u, 0x01fac802u, 0x01fac900u,
++    0x01facd02u, 0x01fadd00u, 0x01fadf02u, 0x01faeb00u, 0x01faef02u,
++    0x01faf900u, 0x01fb0002u, 0x01fb9300u, 0x01fb9402u, 0x01fbfb00u,
++    0x0e010005u, 0x0e01f000u,
++};
++inline constexpr std::uint32_t kFrRuns[] = {
++    0x00000000u, 0x00000901u, 0x00000b00u, 0x00000d01u, 0x00000e00u,
++    0x00002001u, 0x00002402u, 0x00002501u, 0x00002b02u, 0x00002c01u,
++    0x00003002u, 0x00003a01u, 0x00003c02u, 0x00003f01u, 0x00004102u,
++    0x00005b01u, 0x00005e02u, 0x00005f01u, 0x00006002u, 0x00007b01u,
++    0x00007c02u, 0x00007d01u, 0x00007e02u, 0x00007f00u, 0x0000a001u,
++    0x0000a202u, 0x0000a701u, 0x0000a802u, 0x0000ab01u, 0x0000ac02u,
++    0x0000ad00u, 0x0000ae02u, 0x0000b601u, 0x0000b802u, 0x0000bb01u,
++    0x0000bc02u, 0x0000bf01u, 0x0000c002u, 0x0002ea00u, 0x0002ec02u,
++    0x00030005u, 0x00034200u, 0x00034305u, 0x00034500u, 0x00034605u,
++    0x00037000u, 0x00037e01u, 0x00037f00u, 0x00038502u, 0x00038600u,
++    0x00038701u, 0x00038800u, 0x00039402u, 0x00039500u, 0x0003a302u,
++    0x0003a400u, 0x0003a902u, 0x0003aa00u, 0x0003bc02u, 0x0003bd00u,
++    0x0003c002u, 0x0003c100u, 0x00048505u, 0x00048700u, 0x00095105u,
++    0x00095500u, 0x000e3f02u, 0x000e4000u, 0x000fd502u, 0x000fd900u,
++    0x0010fb01u, 0x0010fc00u, 0x001ab005u, 0x001ade00u, 0x001ae005u,
++    0x001aec00u, 0x001d0002u, 0x001d2600u, 0x001d2c02u, 0x001d5d00u,
++    0x001d6202u, 0x001d6600u, 0x001d6b02u, 0x001d7800u, 0x001d7902u,
++    0x001dbf00u, 0x001dc205u, 0x001dfa00u, 0x001dfb05u, 0x001e0002u,
++    0x001f0000u, 0x00200001u, 0x00200b00u, 0x00200d05u, 0x00200e00u,
++    0x00201001u, 0x00202a00u, 0x00202f01u, 0x00204402u, 0x00204501u,
++    0x00204f00u, 0x00205001u, 0x00205202u, 0x00205301u, 0x00205a00u,
++    0x00205b01u, 0x00205d00u, 0x00205e01u, 0x00206000u, 0x00207002u,
++    0x00207200u, 0x00207402u, 0x00207d01u, 0x00207f02u, 0x00208d01u,
++    0x00208f00u, 0x00209002u, 0x00209d00u, 0x0020a002u, 0x0020c200u,
++    0x0020d005u, 0x0020f100u, 0x00210002u, 0x00218c00u, 0x00219002u,
++    0x00230801u, 0x00230c02u, 0x00232901u, 0x00232b02u, 0x00242a00u,
++    0x00244002u, 0x00244b00u, 0x00246002u, 0x00276801u, 0x00277602u,
++    0x0027c501u, 0x0027c702u, 0x0027e601u, 0x0027f002u, 0x00280000u,
++    0x00290002u, 0x00298301u, 0x00299902u, 0x0029d801u, 0x0029dc02u,
++    0x0029fc01u, 0x0029fe02u, 0x002b7400u, 0x002b7602u, 0x002c0000u,
++    0x002c6002u, 0x002c8000u, 0x002e0001u, 0x002e2f02u, 0x002e3000u,
++    0x002e3201u, 0x002e3c00u, 0x002e3d01u, 0x002e4100u, 0x002e4201u,
++    0x002e4300u, 0x002e4401u, 0x002e5002u, 0x002e5201u, 0x002e5e00u,
++    0x00300001u, 0x00300100u, 0x00300402u, 0x00300500u, 0x00301202u,
++    0x00301300u, 0x00302002u, 0x00302100u, 0x00303602u, 0x00303700u,
++    0x00324802u, 0x00326000u, 0x00327f02u, 0x00328000u, 0x0032b102u,
++    0x0032c000u, 0x0032cc02u, 0x0032d000u, 0x00337102u, 0x00337b00u,
++    0x00338002u, 0x0033e000u, 0x0033ff02u, 0x00340000u, 0x004dc002u,
++    0x004e0000u, 0x00a70002u, 0x00a7dd00u, 0x00a7f102u, 0x00a80000u,
++    0x00a92e01u, 0x00a92f00u, 0x00ab3002u, 0x00ab6500u, 0x00ab6602u,
++    0x00ab6c00u, 0x00fb0002u, 0x00fb0700u, 0x00fe0005u, 0x00fe1001u,
++    0x00fe1a00u, 0x00fe2005u, 0x00fe2e00u, 0x00fe3001u, 0x00fe4500u,
++    0x00fe4701u, 0x00fe5300u, 0x00fe5401u, 0x00fe6202u, 0x00fe6301u,
++    0x00fe6402u, 0x00fe6700u, 0x00fe6801u, 0x00fe6902u, 0x00fe6a01u,
++    0x00fe6c00u, 0x00ff0101u, 0x00ff0402u, 0x00ff0501u, 0x00ff0b02u,
++    0x00ff0c01u, 0x00ff1002u, 0x00ff1a01u, 0x00ff1c02u, 0x00ff1f01u,
++    0x00ff2102u, 0x00ff3b01u, 0x00ff3e02u, 0x00ff3f01u, 0x00ff4002u,
++    0x00ff5b01u, 0x00ff5c02u, 0x00ff5d01u, 0x00ff5e02u, 0x00ff5f01u,
++    0x00ff6100u, 0x00ffe002u, 0x00ffe700u, 0x00ffe802u, 0x00ffef00u,
++    0x00fffc02u, 0x00fffd00u, 0x01019002u, 0x01019d00u, 0x0101d002u,
++    0x0101fd05u, 0x0101fe00u, 0x01078002u, 0x01078600u, 0x01078702u,
++    0x0107b100u, 0x0107b202u, 0x0107bb00u, 0x01cc0002u, 0x01ccfd00u,
++    0x01cd0002u, 0x01ceb400u, 0x01ceba02u, 0x01ced100u, 0x01cee002u,
++    0x01cef100u, 0x01cf0005u, 0x01cf2e00u, 0x01cf3005u, 0x01cf4700u,
++    0x01cf5002u, 0x01cfc400u, 0x01d00002u, 0x01d0f600u, 0x01d10002u,
++    0x01d12700u, 0x01d12902u, 0x01d16505u, 0x01d16a02u, 0x01d16d05u,
++    0x01d17300u, 0x01d17b05u, 0x01d18302u, 0x01d18505u, 0x01d18c02u,
++    0x01d1aa05u, 0x01d1ae02u, 0x01d1eb00u, 0x01d2c002u, 0x01d2d400u,
++    0x01d2e002u, 0x01d2f400u, 0x01d30002u, 0x01d35700u, 0x01d37202u,
++    0x01d37900u, 0x01d40002u, 0x01d45500u, 0x01d45602u, 0x01d49d00u,
++    0x01d49e02u, 0x01d4a000u, 0x01d4a202u, 0x01d4a300u, 0x01d4a502u,
++    0x01d4a700u, 0x01d4a902u, 0x01d4ad00u, 0x01d4ae02u, 0x01d4ba00u,
++    0x01d4bb02u, 0x01d4bc00u, 0x01d4bd02u, 0x01d4c400u, 0x01d4c502u,
++    0x01d50600u, 0x01d50702u, 0x01d50b00u, 0x01d50d02u, 0x01d51500u,
++    0x01d51602u, 0x01d51d00u, 0x01d51e02u, 0x01d53a00u, 0x01d53b02u,
++    0x01d53f00u, 0x01d54002u, 0x01d54500u, 0x01d54602u, 0x01d54700u,
++    0x01d54a02u, 0x01d55100u, 0x01d55202u, 0x01d6a600u, 0x01d6a802u,
++    0x01d7cc00u, 0x01d7ce02u, 0x01d80000u, 0x01df0002u, 0x01df1f00u,
++    0x01df2502u, 0x01df2b00u, 0x01ec7102u, 0x01ecb500u, 0x01ed0102u,
++    0x01ed3e00u, 0x01f00002u, 0x01f02c00u, 0x01f03002u, 0x01f09400u,
++    0x01f0a002u, 0x01f0af00u, 0x01f0b102u, 0x01f0c000u, 0x01f0c102u,
++    0x01f0d000u, 0x01f0d102u, 0x01f0f600u, 0x01f10002u, 0x01f1ae00u,
++    0x01f1e602u, 0x01f20000u, 0x01f20102u, 0x01f20300u, 0x01f21002u,
++    0x01f23c00u, 0x01f24002u, 0x01f24900u, 0x01f26002u, 0x01f26600u,
++    0x01f30002u, 0x01f6d900u, 0x01f6dc02u, 0x01f6ed00u, 0x01f6f002u,
++    0x01f6fd00u, 0x01f70002u, 0x01f7da00u, 0x01f7e002u, 0x01f7ec00u,
++    0x01f7f002u, 0x01f7f100u, 0x01f80002u, 0x01f80c00u, 0x01f81002u,
++    0x01f84800u, 0x01f85002u, 0x01f85a00u, 0x01f86002u, 0x01f88800u,
++    0x01f89002u, 0x01f8ae00u, 0x01f8b002u, 0x01f8bc00u, 0x01f8c002u,
++    0x01f8c200u, 0x01f8d002u, 0x01f8d900u, 0x01f90002u, 0x01fa5800u,
++    0x01fa6002u, 0x01fa6e00u, 0x01fa7002u, 0x01fa7d00u, 0x01fa8002u,
++    0x01fa8b00u, 0x01fa8e02u, 0x01fac700u, 0x01fac802u, 0x01fac900u,
++    0x01facd02u, 0x01fadd00u, 0x01fadf02u, 0x01faeb00u, 0x01faef02u,
++    0x01faf900u, 0x01fb0002u, 0x01fb9300u, 0x01fb9402u, 0x01fbfb00u,
++    0x0e010005u, 0x0e01f000u,
++};
++inline constexpr std::uint32_t kEsRuns[] = {
++    0x00000000u, 0x00000901u, 0x00000b00u, 0x00000d01u, 0x00000e00u,
++    0x00002001u, 0x00002402u, 0x00002501u, 0x00002b02u, 0x00002c01u,
++    0x00003002u, 0x00003a01u, 0x00003c02u, 0x00003f01u, 0x00004102u,
++    0x00005b01u, 0x00005e02u, 0x00005f01u, 0x00006002u, 0x00007b01u,
++    0x00007c02u, 0x00007d01u, 0x00007e02u, 0x00007f00u, 0x0000a001u,
++    0x0000a202u, 0x0000a701u, 0x0000a802u, 0x0000ab01u, 0x0000ac02u,
++    0x0000ad00u, 0x0000ae02u, 0x0000b601u, 0x0000b802u, 0x0000bb01u,
++    0x0000bc02u, 0x0000bf01u, 0x0000c002u, 0x0002ea00u, 0x0002ec02u,
++    0x00030005u, 0x00034200u, 0x00034305u, 0x00034500u, 0x00034605u,
++    0x00037000u, 0x00037e01u, 0x00037f00u, 0x00038502u, 0x00038600u,
++    0x00038701u, 0x00038800u, 0x00039402u, 0x00039500u, 0x0003a302u,
++    0x0003a400u, 0x0003a902u, 0x0003aa00u, 0x0003bc02u, 0x0003bd00u,
++    0x0003c002u, 0x0003c100u, 0x00048505u, 0x00048700u, 0x00095105u,
++    0x00095500u, 0x000e3f02u, 0x000e4000u, 0x000fd502u, 0x000fd900u,
++    0x0010fb01u, 0x0010fc00u, 0x001ab005u, 0x001ade00u, 0x001ae005u,
++    0x001aec00u, 0x001d0002u, 0x001d2600u, 0x001d2c02u, 0x001d5d00u,
++    0x001d6202u, 0x001d6600u, 0x001d6b02u, 0x001d7800u, 0x001d7902u,
++    0x001dbf00u, 0x001dc205u, 0x001dfa00u, 0x001dfb05u, 0x001e0002u,
++    0x001f0000u, 0x00200001u, 0x00200b00u, 0x00200d05u, 0x00200e00u,
++    0x00201001u, 0x00202a00u, 0x00202f01u, 0x00204402u, 0x00204501u,
++    0x00204f00u, 0x00205001u, 0x00205202u, 0x00205301u, 0x00205a00u,
++    0x00205b01u, 0x00205d00u, 0x00205e01u, 0x00206000u, 0x00207002u,
++    0x00207200u, 0x00207402u, 0x00207d01u, 0x00207f02u, 0x00208d01u,
++    0x00208f00u, 0x00209002u, 0x00209d00u, 0x0020a002u, 0x0020c200u,
++    0x0020d005u, 0x0020f100u, 0x00210002u, 0x00218c00u, 0x00219002u,
++    0x00230801u, 0x00230c02u, 0x00232901u, 0x00232b02u, 0x00242a00u,
++    0x00244002u, 0x00244b00u, 0x00246002u, 0x00276801u, 0x00277602u,
++    0x0027c501u, 0x0027c702u, 0x0027e601u, 0x0027f002u, 0x00280000u,
++    0x00290002u, 0x00298301u, 0x00299902u, 0x0029d801u, 0x0029dc02u,
++    0x0029fc01u, 0x0029fe02u, 0x002b7400u, 0x002b7602u, 0x002c0000u,
++    0x002c6002u, 0x002c8000u, 0x002e0001u, 0x002e2f02u, 0x002e3000u,
++    0x002e3201u, 0x002e3c00u, 0x002e3d01u, 0x002e4100u, 0x002e4201u,
++    0x002e4300u, 0x002e4401u, 0x002e5002u, 0x002e5201u, 0x002e5e00u,
++    0x00300001u, 0x00300100u, 0x00300402u, 0x00300500u, 0x00301202u,
++    0x00301300u, 0x00302002u, 0x00302100u, 0x00303602u, 0x00303700u,
++    0x00324802u, 0x00326000u, 0x00327f02u, 0x00328000u, 0x0032b102u,
++    0x0032c000u, 0x0032cc02u, 0x0032d000u, 0x00337102u, 0x00337b00u,
++    0x00338002u, 0x0033e000u, 0x0033ff02u, 0x00340000u, 0x004dc002u,
++    0x004e0000u, 0x00a70002u, 0x00a7dd00u, 0x00a7f102u, 0x00a80000u,
++    0x00a92e01u, 0x00a92f00u, 0x00ab3002u, 0x00ab6500u, 0x00ab6602u,
++    0x00ab6c00u, 0x00fb0002u, 0x00fb0700u, 0x00fe0005u, 0x00fe1001u,
++    0x00fe1a00u, 0x00fe2005u, 0x00fe2e00u, 0x00fe3001u, 0x00fe4500u,
++    0x00fe4701u, 0x00fe5300u, 0x00fe5401u, 0x00fe6202u, 0x00fe6301u,
++    0x00fe6402u, 0x00fe6700u, 0x00fe6801u, 0x00fe6902u, 0x00fe6a01u,
++    0x00fe6c00u, 0x00ff0101u, 0x00ff0402u, 0x00ff0501u, 0x00ff0b02u,
++    0x00ff0c01u, 0x00ff1002u, 0x00ff1a01u, 0x00ff1c02u, 0x00ff1f01u,
++    0x00ff2102u, 0x00ff3b01u, 0x00ff3e02u, 0x00ff3f01u, 0x00ff4002u,
++    0x00ff5b01u, 0x00ff5c02u, 0x00ff5d01u, 0x00ff5e02u, 0x00ff5f01u,
++    0x00ff6100u, 0x00ffe002u, 0x00ffe700u, 0x00ffe802u, 0x00ffef00u,
++    0x00fffc02u, 0x00fffd00u, 0x01019002u, 0x01019d00u, 0x0101d002u,
++    0x0101fd05u, 0x0101fe00u, 0x01078002u, 0x01078600u, 0x01078702u,
++    0x0107b100u, 0x0107b202u, 0x0107bb00u, 0x01cc0002u, 0x01ccfd00u,
++    0x01cd0002u, 0x01ceb400u, 0x01ceba02u, 0x01ced100u, 0x01cee002u,
++    0x01cef100u, 0x01cf0005u, 0x01cf2e00u, 0x01cf3005u, 0x01cf4700u,
++    0x01cf5002u, 0x01cfc400u, 0x01d00002u, 0x01d0f600u, 0x01d10002u,
++    0x01d12700u, 0x01d12902u, 0x01d16505u, 0x01d16a02u, 0x01d16d05u,
++    0x01d17300u, 0x01d17b05u, 0x01d18302u, 0x01d18505u, 0x01d18c02u,
++    0x01d1aa05u, 0x01d1ae02u, 0x01d1eb00u, 0x01d2c002u, 0x01d2d400u,
++    0x01d2e002u, 0x01d2f400u, 0x01d30002u, 0x01d35700u, 0x01d37202u,
++    0x01d37900u, 0x01d40002u, 0x01d45500u, 0x01d45602u, 0x01d49d00u,
++    0x01d49e02u, 0x01d4a000u, 0x01d4a202u, 0x01d4a300u, 0x01d4a502u,
++    0x01d4a700u, 0x01d4a902u, 0x01d4ad00u, 0x01d4ae02u, 0x01d4ba00u,
++    0x01d4bb02u, 0x01d4bc00u, 0x01d4bd02u, 0x01d4c400u, 0x01d4c502u,
++    0x01d50600u, 0x01d50702u, 0x01d50b00u, 0x01d50d02u, 0x01d51500u,
++    0x01d51602u, 0x01d51d00u, 0x01d51e02u, 0x01d53a00u, 0x01d53b02u,
++    0x01d53f00u, 0x01d54002u, 0x01d54500u, 0x01d54602u, 0x01d54700u,
++    0x01d54a02u, 0x01d55100u, 0x01d55202u, 0x01d6a600u, 0x01d6a802u,
++    0x01d7cc00u, 0x01d7ce02u, 0x01d80000u, 0x01df0002u, 0x01df1f00u,
++    0x01df2502u, 0x01df2b00u, 0x01ec7102u, 0x01ecb500u, 0x01ed0102u,
++    0x01ed3e00u, 0x01f00002u, 0x01f02c00u, 0x01f03002u, 0x01f09400u,
++    0x01f0a002u, 0x01f0af00u, 0x01f0b102u, 0x01f0c000u, 0x01f0c102u,
++    0x01f0d000u, 0x01f0d102u, 0x01f0f600u, 0x01f10002u, 0x01f1ae00u,
++    0x01f1e602u, 0x01f20000u, 0x01f20102u, 0x01f20300u, 0x01f21002u,
++    0x01f23c00u, 0x01f24002u, 0x01f24900u, 0x01f26002u, 0x01f26600u,
++    0x01f30002u, 0x01f6d900u, 0x01f6dc02u, 0x01f6ed00u, 0x01f6f002u,
++    0x01f6fd00u, 0x01f70002u, 0x01f7da00u, 0x01f7e002u, 0x01f7ec00u,
++    0x01f7f002u, 0x01f7f100u, 0x01f80002u, 0x01f80c00u, 0x01f81002u,
++    0x01f84800u, 0x01f85002u, 0x01f85a00u, 0x01f86002u, 0x01f88800u,
++    0x01f89002u, 0x01f8ae00u, 0x01f8b002u, 0x01f8bc00u, 0x01f8c002u,
++    0x01f8c200u, 0x01f8d002u, 0x01f8d900u, 0x01f90002u, 0x01fa5800u,
++    0x01fa6002u, 0x01fa6e00u, 0x01fa7002u, 0x01fa7d00u, 0x01fa8002u,
++    0x01fa8b00u, 0x01fa8e02u, 0x01fac700u, 0x01fac802u, 0x01fac900u,
++    0x01facd02u, 0x01fadd00u, 0x01fadf02u, 0x01faeb00u, 0x01faef02u,
++    0x01faf900u, 0x01fb0002u, 0x01fb9300u, 0x01fb9402u, 0x01fbfb00u,
++    0x0e010005u, 0x0e01f000u,
++};
++inline constexpr std::uint32_t kPlRuns[] = {
++    0x00000000u, 0x00000901u, 0x00000b00u, 0x00000d01u, 0x00000e00u,
++    0x00002001u, 0x00002402u, 0x00002501u, 0x00002b02u, 0x00002c01u,
++    0x00003002u, 0x00003a01u, 0x00003c02u, 0x00003f01u, 0x00004102u,
++    0x00005b01u, 0x00005e02u, 0x00005f01u, 0x00006002u, 0x00007b01u,
++    0x00007c02u, 0x00007d01u, 0x00007e02u, 0x00007f00u, 0x0000a001u,
++    0x0000a202u, 0x0000a701u, 0x0000a802u, 0x0000ab01u, 0x0000ac02u,
++    0x0000ad00u, 0x0000ae02u, 0x0000b601u, 0x0000b802u, 0x0000bb01u,
++    0x0000bc02u, 0x0000bf01u, 0x0000c002u, 0x0002ea00u, 0x0002ec02u,
++    0x00030005u, 0x00034200u, 0x00034305u, 0x00034500u, 0x00034605u,
++    0x00037000u, 0x00037e01u, 0x00037f00u, 0x00038502u, 0x00038600u,
++    0x00038701u, 0x00038800u, 0x00039402u, 0x00039500u, 0x0003a302u,
++    0x0003a400u, 0x0003a902u, 0x0003aa00u, 0x0003bc02u, 0x0003bd00u,
++    0x0003c002u, 0x0003c100u, 0x00048505u, 0x00048700u, 0x00095105u,
++    0x00095500u, 0x000e3f02u, 0x000e4000u, 0x000fd502u, 0x000fd900u,
++    0x0010fb01u, 0x0010fc00u, 0x001ab005u, 0x001ade00u, 0x001ae005u,
++    0x001aec00u, 0x001d0002u, 0x001d2600u, 0x001d2c02u, 0x001d5d00u,
++    0x001d6202u, 0x001d6600u, 0x001d6b02u, 0x001d7800u, 0x001d7902u,
++    0x001dbf00u, 0x001dc205u, 0x001dfa00u, 0x001dfb05u, 0x001e0002u,
++    0x001f0000u, 0x00200001u, 0x00200b00u, 0x00200d05u, 0x00200e00u,
++    0x00201001u, 0x00202a00u, 0x00202f01u, 0x00204402u, 0x00204501u,
++    0x00204f00u, 0x00205001u, 0x00205202u, 0x00205301u, 0x00205a00u,
++    0x00205b01u, 0x00205d00u, 0x00205e01u, 0x00206000u, 0x00207002u,
++    0x00207200u, 0x00207402u, 0x00207d01u, 0x00207f02u, 0x00208d01u,
++    0x00208f00u, 0x00209002u, 0x00209d00u, 0x0020a002u, 0x0020c200u,
++    0x0020d005u, 0x0020f100u, 0x00210002u, 0x00218c00u, 0x00219002u,
++    0x00230801u, 0x00230c02u, 0x00232901u, 0x00232b02u, 0x00242a00u,
++    0x00244002u, 0x00244b00u, 0x00246002u, 0x00276801u, 0x00277602u,
++    0x0027c501u, 0x0027c702u, 0x0027e601u, 0x0027f002u, 0x00280000u,
++    0x00290002u, 0x00298301u, 0x00299902u, 0x0029d801u, 0x0029dc02u,
++    0x0029fc01u, 0x0029fe02u, 0x002b7400u, 0x002b7602u, 0x002c0000u,
++    0x002c6002u, 0x002c8000u, 0x002e0001u, 0x002e2f02u, 0x002e3000u,
++    0x002e3201u, 0x002e3c00u, 0x002e3d01u, 0x002e4100u, 0x002e4201u,
++    0x002e4300u, 0x002e4401u, 0x002e5002u, 0x002e5201u, 0x002e5e00u,
++    0x00300001u, 0x00300100u, 0x00300402u, 0x00300500u, 0x00301202u,
++    0x00301300u, 0x00302002u, 0x00302100u, 0x00303602u, 0x00303700u,
++    0x00324802u, 0x00326000u, 0x00327f02u, 0x00328000u, 0x0032b102u,
++    0x0032c000u, 0x0032cc02u, 0x0032d000u, 0x00337102u, 0x00337b00u,
++    0x00338002u, 0x0033e000u, 0x0033ff02u, 0x00340000u, 0x004dc002u,
++    0x004e0000u, 0x00a70002u, 0x00a7dd00u, 0x00a7f102u, 0x00a80000u,
++    0x00a92e01u, 0x00a92f00u, 0x00ab3002u, 0x00ab6500u, 0x00ab6602u,
++    0x00ab6c00u, 0x00fb0002u, 0x00fb0700u, 0x00fe0005u, 0x00fe1001u,
++    0x00fe1a00u, 0x00fe2005u, 0x00fe2e00u, 0x00fe3001u, 0x00fe4500u,
++    0x00fe4701u, 0x00fe5300u, 0x00fe5401u, 0x00fe6202u, 0x00fe6301u,
++    0x00fe6402u, 0x00fe6700u, 0x00fe6801u, 0x00fe6902u, 0x00fe6a01u,
++    0x00fe6c00u, 0x00ff0101u, 0x00ff0402u, 0x00ff0501u, 0x00ff0b02u,
++    0x00ff0c01u, 0x00ff1002u, 0x00ff1a01u, 0x00ff1c02u, 0x00ff1f01u,
++    0x00ff2102u, 0x00ff3b01u, 0x00ff3e02u, 0x00ff3f01u, 0x00ff4002u,
++    0x00ff5b01u, 0x00ff5c02u, 0x00ff5d01u, 0x00ff5e02u, 0x00ff5f01u,
++    0x00ff6100u, 0x00ffe002u, 0x00ffe700u, 0x00ffe802u, 0x00ffef00u,
++    0x00fffc02u, 0x00fffd00u, 0x01019002u, 0x01019d00u, 0x0101d002u,
++    0x0101fd05u, 0x0101fe00u, 0x01078002u, 0x01078600u, 0x01078702u,
++    0x0107b100u, 0x0107b202u, 0x0107bb00u, 0x01cc0002u, 0x01ccfd00u,
++    0x01cd0002u, 0x01ceb400u, 0x01ceba02u, 0x01ced100u, 0x01cee002u,
++    0x01cef100u, 0x01cf0005u, 0x01cf2e00u, 0x01cf3005u, 0x01cf4700u,
++    0x01cf5002u, 0x01cfc400u, 0x01d00002u, 0x01d0f600u, 0x01d10002u,
++    0x01d12700u, 0x01d12902u, 0x01d16505u, 0x01d16a02u, 0x01d16d05u,
++    0x01d17300u, 0x01d17b05u, 0x01d18302u, 0x01d18505u, 0x01d18c02u,
++    0x01d1aa05u, 0x01d1ae02u, 0x01d1eb00u, 0x01d2c002u, 0x01d2d400u,
++    0x01d2e002u, 0x01d2f400u, 0x01d30002u, 0x01d35700u, 0x01d37202u,
++    0x01d37900u, 0x01d40002u, 0x01d45500u, 0x01d45602u, 0x01d49d00u,
++    0x01d49e02u, 0x01d4a000u, 0x01d4a202u, 0x01d4a300u, 0x01d4a502u,
++    0x01d4a700u, 0x01d4a902u, 0x01d4ad00u, 0x01d4ae02u, 0x01d4ba00u,
++    0x01d4bb02u, 0x01d4bc00u, 0x01d4bd02u, 0x01d4c400u, 0x01d4c502u,
++    0x01d50600u, 0x01d50702u, 0x01d50b00u, 0x01d50d02u, 0x01d51500u,
++    0x01d51602u, 0x01d51d00u, 0x01d51e02u, 0x01d53a00u, 0x01d53b02u,
++    0x01d53f00u, 0x01d54002u, 0x01d54500u, 0x01d54602u, 0x01d54700u,
++    0x01d54a02u, 0x01d55100u, 0x01d55202u, 0x01d6a600u, 0x01d6a802u,
++    0x01d7cc00u, 0x01d7ce02u, 0x01d80000u, 0x01df0002u, 0x01df1f00u,
++    0x01df2502u, 0x01df2b00u, 0x01ec7102u, 0x01ecb500u, 0x01ed0102u,
++    0x01ed3e00u, 0x01f00002u, 0x01f02c00u, 0x01f03002u, 0x01f09400u,
++    0x01f0a002u, 0x01f0af00u, 0x01f0b102u, 0x01f0c000u, 0x01f0c102u,
++    0x01f0d000u, 0x01f0d102u, 0x01f0f600u, 0x01f10002u, 0x01f1ae00u,
++    0x01f1e602u, 0x01f20000u, 0x01f20102u, 0x01f20300u, 0x01f21002u,
++    0x01f23c00u, 0x01f24002u, 0x01f24900u, 0x01f26002u, 0x01f26600u,
++    0x01f30002u, 0x01f6d900u, 0x01f6dc02u, 0x01f6ed00u, 0x01f6f002u,
++    0x01f6fd00u, 0x01f70002u, 0x01f7da00u, 0x01f7e002u, 0x01f7ec00u,
++    0x01f7f002u, 0x01f7f100u, 0x01f80002u, 0x01f80c00u, 0x01f81002u,
++    0x01f84800u, 0x01f85002u, 0x01f85a00u, 0x01f86002u, 0x01f88800u,
++    0x01f89002u, 0x01f8ae00u, 0x01f8b002u, 0x01f8bc00u, 0x01f8c002u,
++    0x01f8c200u, 0x01f8d002u, 0x01f8d900u, 0x01f90002u, 0x01fa5800u,
++    0x01fa6002u, 0x01fa6e00u, 0x01fa7002u, 0x01fa7d00u, 0x01fa8002u,
++    0x01fa8b00u, 0x01fa8e02u, 0x01fac700u, 0x01fac802u, 0x01fac900u,
++    0x01facd02u, 0x01fadd00u, 0x01fadf02u, 0x01faeb00u, 0x01faef02u,
++    0x01faf900u, 0x01fb0002u, 0x01fb9300u, 0x01fb9402u, 0x01fbfb00u,
++    0x0e010005u, 0x0e01f000u,
++};
++inline constexpr std::uint32_t kViRuns[] = {
++    0x00000000u, 0x00000901u, 0x00000b00u, 0x00000d01u, 0x00000e00u,
++    0x00002001u, 0x00002402u, 0x00002501u, 0x00002b02u, 0x00002c01u,
++    0x00003002u, 0x00003a01u, 0x00003c02u, 0x00003f01u, 0x00004102u,
++    0x00005b01u, 0x00005e02u, 0x00005f01u, 0x00006002u, 0x00007b01u,
++    0x00007c02u, 0x00007d01u, 0x00007e02u, 0x00007f00u, 0x0000a001u,
++    0x0000a202u, 0x0000a701u, 0x0000a802u, 0x0000ab01u, 0x0000ac02u,
++    0x0000ad00u, 0x0000ae02u, 0x0000b601u, 0x0000b802u, 0x0000bb01u,
++    0x0000bc02u, 0x0000bf01u, 0x0000c002u, 0x0002ea00u, 0x0002ec02u,
++    0x00030005u, 0x00034200u, 0x00034305u, 0x00034500u, 0x00034605u,
++    0x00037000u, 0x00037e01u, 0x00037f00u, 0x00038502u, 0x00038600u,
++    0x00038701u, 0x00038800u, 0x00039402u, 0x00039500u, 0x0003a302u,
++    0x0003a400u, 0x0003a902u, 0x0003aa00u, 0x0003bc02u, 0x0003bd00u,
++    0x0003c002u, 0x0003c100u, 0x00048505u, 0x00048700u, 0x00095105u,
++    0x00095500u, 0x000e3f02u, 0x000e4000u, 0x000fd502u, 0x000fd900u,
++    0x0010fb01u, 0x0010fc00u, 0x001ab005u, 0x001ade00u, 0x001ae005u,
++    0x001aec00u, 0x001d0002u, 0x001d2600u, 0x001d2c02u, 0x001d5d00u,
++    0x001d6202u, 0x001d6600u, 0x001d6b02u, 0x001d7800u, 0x001d7902u,
++    0x001dbf00u, 0x001dc205u, 0x001dfa00u, 0x001dfb05u, 0x001e0002u,
++    0x001f0000u, 0x00200001u, 0x00200b00u, 0x00200d05u, 0x00200e00u,
++    0x00201001u, 0x00202a00u, 0x00202f01u, 0x00204402u, 0x00204501u,
++    0x00204f00u, 0x00205001u, 0x00205202u, 0x00205301u, 0x00205a00u,
++    0x00205b01u, 0x00205d00u, 0x00205e01u, 0x00206000u, 0x00207002u,
++    0x00207200u, 0x00207402u, 0x00207d01u, 0x00207f02u, 0x00208d01u,
++    0x00208f00u, 0x00209002u, 0x00209d00u, 0x0020a002u, 0x0020c200u,
++    0x0020d005u, 0x0020f100u, 0x00210002u, 0x00218c00u, 0x00219002u,
++    0x00230801u, 0x00230c02u, 0x00232901u, 0x00232b02u, 0x00242a00u,
++    0x00244002u, 0x00244b00u, 0x00246002u, 0x00276801u, 0x00277602u,
++    0x0027c501u, 0x0027c702u, 0x0027e601u, 0x0027f002u, 0x00280000u,
++    0x00290002u, 0x00298301u, 0x00299902u, 0x0029d801u, 0x0029dc02u,
++    0x0029fc01u, 0x0029fe02u, 0x002b7400u, 0x002b7602u, 0x002c0000u,
++    0x002c6002u, 0x002c8000u, 0x002e0001u, 0x002e2f02u, 0x002e3000u,
++    0x002e3201u, 0x002e3c00u, 0x002e3d01u, 0x002e4100u, 0x002e4201u,
++    0x002e4300u, 0x002e4401u, 0x002e5002u, 0x002e5201u, 0x002e5e00u,
++    0x00300001u, 0x00300100u, 0x00300402u, 0x00300500u, 0x00301202u,
++    0x00301300u, 0x00302002u, 0x00302100u, 0x00303602u, 0x00303700u,
++    0x00324802u, 0x00326000u, 0x00327f02u, 0x00328000u, 0x0032b102u,
++    0x0032c000u, 0x0032cc02u, 0x0032d000u, 0x00337102u, 0x00337b00u,
++    0x00338002u, 0x0033e000u, 0x0033ff02u, 0x00340000u, 0x004dc002u,
++    0x004e0000u, 0x00a70002u, 0x00a7dd00u, 0x00a7f102u, 0x00a80000u,
++    0x00a92e01u, 0x00a92f00u, 0x00ab3002u, 0x00ab6500u, 0x00ab6602u,
++    0x00ab6c00u, 0x00fb0002u, 0x00fb0700u, 0x00fe0005u, 0x00fe1001u,
++    0x00fe1a00u, 0x00fe2005u, 0x00fe2e00u, 0x00fe3001u, 0x00fe4500u,
++    0x00fe4701u, 0x00fe5300u, 0x00fe5401u, 0x00fe6202u, 0x00fe6301u,
++    0x00fe6402u, 0x00fe6700u, 0x00fe6801u, 0x00fe6902u, 0x00fe6a01u,
++    0x00fe6c00u, 0x00ff0101u, 0x00ff0402u, 0x00ff0501u, 0x00ff0b02u,
++    0x00ff0c01u, 0x00ff1002u, 0x00ff1a01u, 0x00ff1c02u, 0x00ff1f01u,
++    0x00ff2102u, 0x00ff3b01u, 0x00ff3e02u, 0x00ff3f01u, 0x00ff4002u,
++    0x00ff5b01u, 0x00ff5c02u, 0x00ff5d01u, 0x00ff5e02u, 0x00ff5f01u,
++    0x00ff6100u, 0x00ffe002u, 0x00ffe700u, 0x00ffe802u, 0x00ffef00u,
++    0x00fffc02u, 0x00fffd00u, 0x01019002u, 0x01019d00u, 0x0101d002u,
++    0x0101fd05u, 0x0101fe00u, 0x01078002u, 0x01078600u, 0x01078702u,
++    0x0107b100u, 0x0107b202u, 0x0107bb00u, 0x01cc0002u, 0x01ccfd00u,
++    0x01cd0002u, 0x01ceb400u, 0x01ceba02u, 0x01ced100u, 0x01cee002u,
++    0x01cef100u, 0x01cf0005u, 0x01cf2e00u, 0x01cf3005u, 0x01cf4700u,
++    0x01cf5002u, 0x01cfc400u, 0x01d00002u, 0x01d0f600u, 0x01d10002u,
++    0x01d12700u, 0x01d12902u, 0x01d16505u, 0x01d16a02u, 0x01d16d05u,
++    0x01d17300u, 0x01d17b05u, 0x01d18302u, 0x01d18505u, 0x01d18c02u,
++    0x01d1aa05u, 0x01d1ae02u, 0x01d1eb00u, 0x01d2c002u, 0x01d2d400u,
++    0x01d2e002u, 0x01d2f400u, 0x01d30002u, 0x01d35700u, 0x01d37202u,
++    0x01d37900u, 0x01d40002u, 0x01d45500u, 0x01d45602u, 0x01d49d00u,
++    0x01d49e02u, 0x01d4a000u, 0x01d4a202u, 0x01d4a300u, 0x01d4a502u,
++    0x01d4a700u, 0x01d4a902u, 0x01d4ad00u, 0x01d4ae02u, 0x01d4ba00u,
++    0x01d4bb02u, 0x01d4bc00u, 0x01d4bd02u, 0x01d4c400u, 0x01d4c502u,
++    0x01d50600u, 0x01d50702u, 0x01d50b00u, 0x01d50d02u, 0x01d51500u,
++    0x01d51602u, 0x01d51d00u, 0x01d51e02u, 0x01d53a00u, 0x01d53b02u,
++    0x01d53f00u, 0x01d54002u, 0x01d54500u, 0x01d54602u, 0x01d54700u,
++    0x01d54a02u, 0x01d55100u, 0x01d55202u, 0x01d6a600u, 0x01d6a802u,
++    0x01d7cc00u, 0x01d7ce02u, 0x01d80000u, 0x01df0002u, 0x01df1f00u,
++    0x01df2502u, 0x01df2b00u, 0x01ec7102u, 0x01ecb500u, 0x01ed0102u,
++    0x01ed3e00u, 0x01f00002u, 0x01f02c00u, 0x01f03002u, 0x01f09400u,
++    0x01f0a002u, 0x01f0af00u, 0x01f0b102u, 0x01f0c000u, 0x01f0c102u,
++    0x01f0d000u, 0x01f0d102u, 0x01f0f600u, 0x01f10002u, 0x01f1ae00u,
++    0x01f1e602u, 0x01f20000u, 0x01f20102u, 0x01f20300u, 0x01f21002u,
++    0x01f23c00u, 0x01f24002u, 0x01f24900u, 0x01f26002u, 0x01f26600u,
++    0x01f30002u, 0x01f6d900u, 0x01f6dc02u, 0x01f6ed00u, 0x01f6f002u,
++    0x01f6fd00u, 0x01f70002u, 0x01f7da00u, 0x01f7e002u, 0x01f7ec00u,
++    0x01f7f002u, 0x01f7f100u, 0x01f80002u, 0x01f80c00u, 0x01f81002u,
++    0x01f84800u, 0x01f85002u, 0x01f85a00u, 0x01f86002u, 0x01f88800u,
++    0x01f89002u, 0x01f8ae00u, 0x01f8b002u, 0x01f8bc00u, 0x01f8c002u,
++    0x01f8c200u, 0x01f8d002u, 0x01f8d900u, 0x01f90002u, 0x01fa5800u,
++    0x01fa6002u, 0x01fa6e00u, 0x01fa7002u, 0x01fa7d00u, 0x01fa8002u,
++    0x01fa8b00u, 0x01fa8e02u, 0x01fac700u, 0x01fac802u, 0x01fac900u,
++    0x01facd02u, 0x01fadd00u, 0x01fadf02u, 0x01faeb00u, 0x01faef02u,
++    0x01faf900u, 0x01fb0002u, 0x01fb9300u, 0x01fb9402u, 0x01fbfb00u,
++    0x0e010005u, 0x0e01f000u,
++};
++inline constexpr std::uint32_t kSrLatnRuns[] = {
++    0x00000000u, 0x00000901u, 0x00000b00u, 0x00000d01u, 0x00000e00u,
++    0x00002001u, 0x00002402u, 0x00002501u, 0x00002b02u, 0x00002c01u,
++    0x00003002u, 0x00003a01u, 0x00003c02u, 0x00003f01u, 0x00004102u,
++    0x00005b01u, 0x00005e02u, 0x00005f01u, 0x00006002u, 0x00007b01u,
++    0x00007c02u, 0x00007d01u, 0x00007e02u, 0x00007f00u, 0x0000a001u,
++    0x0000a202u, 0x0000a701u, 0x0000a802u, 0x0000ab01u, 0x0000ac02u,
++    0x0000ad00u, 0x0000ae02u, 0x0000b601u, 0x0000b802u, 0x0000bb01u,
++    0x0000bc02u, 0x0000bf01u, 0x0000c002u, 0x0002ea00u, 0x0002ec02u,
++    0x00030005u, 0x00034200u, 0x00034305u, 0x00034500u, 0x00034605u,
++    0x00037000u, 0x00037e01u, 0x00037f00u, 0x00038502u, 0x00038600u,
++    0x00038701u, 0x00038800u, 0x00039402u, 0x00039500u, 0x0003a302u,
++    0x0003a400u, 0x0003a902u, 0x0003aa00u, 0x0003bc02u, 0x0003bd00u,
++    0x0003c002u, 0x0003c100u, 0x00048505u, 0x00048700u, 0x00095105u,
++    0x00095500u, 0x000e3f02u, 0x000e4000u, 0x000fd502u, 0x000fd900u,
++    0x0010fb01u, 0x0010fc00u, 0x001ab005u, 0x001ade00u, 0x001ae005u,
++    0x001aec00u, 0x001d0002u, 0x001d2600u, 0x001d2c02u, 0x001d5d00u,
++    0x001d6202u, 0x001d6600u, 0x001d6b02u, 0x001d7800u, 0x001d7902u,
++    0x001dbf00u, 0x001dc205u, 0x001dfa00u, 0x001dfb05u, 0x001e0002u,
++    0x001f0000u, 0x00200001u, 0x00200b00u, 0x00200d05u, 0x00200e00u,
++    0x00201001u, 0x00202a00u, 0x00202f01u, 0x00204402u, 0x00204501u,
++    0x00204f00u, 0x00205001u, 0x00205202u, 0x00205301u, 0x00205a00u,
++    0x00205b01u, 0x00205d00u, 0x00205e01u, 0x00206000u, 0x00207002u,
++    0x00207200u, 0x00207402u, 0x00207d01u, 0x00207f02u, 0x00208d01u,
++    0x00208f00u, 0x00209002u, 0x00209d00u, 0x0020a002u, 0x0020c200u,
++    0x0020d005u, 0x0020f100u, 0x00210002u, 0x00218c00u, 0x00219002u,
++    0x00230801u, 0x00230c02u, 0x00232901u, 0x00232b02u, 0x00242a00u,
++    0x00244002u, 0x00244b00u, 0x00246002u, 0x00276801u, 0x00277602u,
++    0x0027c501u, 0x0027c702u, 0x0027e601u, 0x0027f002u, 0x00280000u,
++    0x00290002u, 0x00298301u, 0x00299902u, 0x0029d801u, 0x0029dc02u,
++    0x0029fc01u, 0x0029fe02u, 0x002b7400u, 0x002b7602u, 0x002c0000u,
++    0x002c6002u, 0x002c8000u, 0x002e0001u, 0x002e2f02u, 0x002e3000u,
++    0x002e3201u, 0x002e3c00u, 0x002e3d01u, 0x002e4100u, 0x002e4201u,
++    0x002e4300u, 0x002e4401u, 0x002e5002u, 0x002e5201u, 0x002e5e00u,
++    0x00300001u, 0x00300100u, 0x00300402u, 0x00300500u, 0x00301202u,
++    0x00301300u, 0x00302002u, 0x00302100u, 0x00303602u, 0x00303700u,
++    0x00324802u, 0x00326000u, 0x00327f02u, 0x00328000u, 0x0032b102u,
++    0x0032c000u, 0x0032cc02u, 0x0032d000u, 0x00337102u, 0x00337b00u,
++    0x00338002u, 0x0033e000u, 0x0033ff02u, 0x00340000u, 0x004dc002u,
++    0x004e0000u, 0x00a70002u, 0x00a7dd00u, 0x00a7f102u, 0x00a80000u,
++    0x00a92e01u, 0x00a92f00u, 0x00ab3002u, 0x00ab6500u, 0x00ab6602u,
++    0x00ab6c00u, 0x00fb0002u, 0x00fb0700u, 0x00fe0005u, 0x00fe1001u,
++    0x00fe1a00u, 0x00fe2005u, 0x00fe2e00u, 0x00fe3001u, 0x00fe4500u,
++    0x00fe4701u, 0x00fe5300u, 0x00fe5401u, 0x00fe6202u, 0x00fe6301u,
++    0x00fe6402u, 0x00fe6700u, 0x00fe6801u, 0x00fe6902u, 0x00fe6a01u,
++    0x00fe6c00u, 0x00ff0101u, 0x00ff0402u, 0x00ff0501u, 0x00ff0b02u,
++    0x00ff0c01u, 0x00ff1002u, 0x00ff1a01u, 0x00ff1c02u, 0x00ff1f01u,
++    0x00ff2102u, 0x00ff3b01u, 0x00ff3e02u, 0x00ff3f01u, 0x00ff4002u,
++    0x00ff5b01u, 0x00ff5c02u, 0x00ff5d01u, 0x00ff5e02u, 0x00ff5f01u,
++    0x00ff6100u, 0x00ffe002u, 0x00ffe700u, 0x00ffe802u, 0x00ffef00u,
++    0x00fffc02u, 0x00fffd00u, 0x01019002u, 0x01019d00u, 0x0101d002u,
++    0x0101fd05u, 0x0101fe00u, 0x01078002u, 0x01078600u, 0x01078702u,
++    0x0107b100u, 0x0107b202u, 0x0107bb00u, 0x01cc0002u, 0x01ccfd00u,
++    0x01cd0002u, 0x01ceb400u, 0x01ceba02u, 0x01ced100u, 0x01cee002u,
++    0x01cef100u, 0x01cf0005u, 0x01cf2e00u, 0x01cf3005u, 0x01cf4700u,
++    0x01cf5002u, 0x01cfc400u, 0x01d00002u, 0x01d0f600u, 0x01d10002u,
++    0x01d12700u, 0x01d12902u, 0x01d16505u, 0x01d16a02u, 0x01d16d05u,
++    0x01d17300u, 0x01d17b05u, 0x01d18302u, 0x01d18505u, 0x01d18c02u,
++    0x01d1aa05u, 0x01d1ae02u, 0x01d1eb00u, 0x01d2c002u, 0x01d2d400u,
++    0x01d2e002u, 0x01d2f400u, 0x01d30002u, 0x01d35700u, 0x01d37202u,
++    0x01d37900u, 0x01d40002u, 0x01d45500u, 0x01d45602u, 0x01d49d00u,
++    0x01d49e02u, 0x01d4a000u, 0x01d4a202u, 0x01d4a300u, 0x01d4a502u,
++    0x01d4a700u, 0x01d4a902u, 0x01d4ad00u, 0x01d4ae02u, 0x01d4ba00u,
++    0x01d4bb02u, 0x01d4bc00u, 0x01d4bd02u, 0x01d4c400u, 0x01d4c502u,
++    0x01d50600u, 0x01d50702u, 0x01d50b00u, 0x01d50d02u, 0x01d51500u,
++    0x01d51602u, 0x01d51d00u, 0x01d51e02u, 0x01d53a00u, 0x01d53b02u,
++    0x01d53f00u, 0x01d54002u, 0x01d54500u, 0x01d54602u, 0x01d54700u,
++    0x01d54a02u, 0x01d55100u, 0x01d55202u, 0x01d6a600u, 0x01d6a802u,
++    0x01d7cc00u, 0x01d7ce02u, 0x01d80000u, 0x01df0002u, 0x01df1f00u,
++    0x01df2502u, 0x01df2b00u, 0x01ec7102u, 0x01ecb500u, 0x01ed0102u,
++    0x01ed3e00u, 0x01f00002u, 0x01f02c00u, 0x01f03002u, 0x01f09400u,
++    0x01f0a002u, 0x01f0af00u, 0x01f0b102u, 0x01f0c000u, 0x01f0c102u,
++    0x01f0d000u, 0x01f0d102u, 0x01f0f600u, 0x01f10002u, 0x01f1ae00u,
++    0x01f1e602u, 0x01f20000u, 0x01f20102u, 0x01f20300u, 0x01f21002u,
++    0x01f23c00u, 0x01f24002u, 0x01f24900u, 0x01f26002u, 0x01f26600u,
++    0x01f30002u, 0x01f6d900u, 0x01f6dc02u, 0x01f6ed00u, 0x01f6f002u,
++    0x01f6fd00u, 0x01f70002u, 0x01f7da00u, 0x01f7e002u, 0x01f7ec00u,
++    0x01f7f002u, 0x01f7f100u, 0x01f80002u, 0x01f80c00u, 0x01f81002u,
++    0x01f84800u, 0x01f85002u, 0x01f85a00u, 0x01f86002u, 0x01f88800u,
++    0x01f89002u, 0x01f8ae00u, 0x01f8b002u, 0x01f8bc00u, 0x01f8c002u,
++    0x01f8c200u, 0x01f8d002u, 0x01f8d900u, 0x01f90002u, 0x01fa5800u,
++    0x01fa6002u, 0x01fa6e00u, 0x01fa7002u, 0x01fa7d00u, 0x01fa8002u,
++    0x01fa8b00u, 0x01fa8e02u, 0x01fac700u, 0x01fac802u, 0x01fac900u,
++    0x01facd02u, 0x01fadd00u, 0x01fadf02u, 0x01faeb00u, 0x01faef02u,
++    0x01faf900u, 0x01fb0002u, 0x01fb9300u, 0x01fb9402u, 0x01fbfb00u,
++    0x0e010005u, 0x0e01f000u,
++};
++inline constexpr std::uint32_t kRuRuns[] = {
++    0x00000000u, 0x00000901u, 0x00000b00u, 0x00000d01u, 0x00000e00u,
++    0x00002001u, 0x00002402u, 0x00002501u, 0x00002b02u, 0x00002c01u,
++    0x00003002u, 0x00003a01u, 0x00003c02u, 0x00003f01u, 0x00004102u,
++    0x00005b01u, 0x00005e02u, 0x00005f01u, 0x00006002u, 0x00007b01u,
++    0x00007c02u, 0x00007d01u, 0x00007e02u, 0x00007f00u, 0x0000a001u,
++    0x0000a202u, 0x0000a701u, 0x0000a802u, 0x0000ab01u, 0x0000ac02u,
++    0x0000ad00u, 0x0000ae02u, 0x0000b601u, 0x0000b802u, 0x0000bb01u,
++    0x0000bc02u, 0x0000bf01u, 0x0000c002u, 0x0002ea00u, 0x0002ec02u,
++    0x00030005u, 0x00034200u, 0x00034305u, 0x00034500u, 0x00034605u,
++    0x00037000u, 0x00037e01u, 0x00037f00u, 0x00038502u, 0x00038600u,
++    0x00038701u, 0x00038800u, 0x00039402u, 0x00039500u, 0x0003a302u,
++    0x0003a400u, 0x0003a902u, 0x0003aa00u, 0x0003bc02u, 0x0003bd00u,
++    0x0003c002u, 0x0003c100u, 0x00040004u, 0x00048307u, 0x00048505u,
++    0x00048707u, 0x00048a04u, 0x00053000u, 0x00095105u, 0x00095500u,
++    0x000e3f02u, 0x000e4000u, 0x000fd502u, 0x000fd900u, 0x0010fb01u,
++    0x0010fc00u, 0x001ab005u, 0x001ade00u, 0x001ae005u, 0x001aec00u,
++    0x001c8004u, 0x001c8b00u, 0x001d0002u, 0x001d2600u, 0x001d2b04u,
++    0x001d2c02u, 0x001d5d00u, 0x001d6202u, 0x001d6600u, 0x001d6b02u,
++    0x001d7804u, 0x001d7902u, 0x001dbf00u, 0x001dc205u, 0x001dfa00u,
++    0x001dfb05u, 0x001e0002u, 0x001f0000u, 0x00200001u, 0x00200b00u,
++    0x00200d05u, 0x00200e00u, 0x00201001u, 0x00202a00u, 0x00202f01u,
++    0x00204402u, 0x00204501u, 0x00204f00u, 0x00205001u, 0x00205202u,
++    0x00205301u, 0x00205a00u, 0x00205b01u, 0x00205d00u, 0x00205e01u,
++    0x00206000u, 0x00207002u, 0x00207200u, 0x00207402u, 0x00207d01u,
++    0x00207f02u, 0x00208d01u, 0x00208f00u, 0x00209002u, 0x00209d00u,
++    0x0020a002u, 0x0020c200u, 0x0020d005u, 0x0020f100u, 0x00210002u,
++    0x00218c00u, 0x00219002u, 0x00230801u, 0x00230c02u, 0x00232901u,
++    0x00232b02u, 0x00242a00u, 0x00244002u, 0x00244b00u, 0x00246002u,
++    0x00276801u, 0x00277602u, 0x0027c501u, 0x0027c702u, 0x0027e601u,
++    0x0027f002u, 0x00280000u, 0x00290002u, 0x00298301u, 0x00299902u,
++    0x0029d801u, 0x0029dc02u, 0x0029fc01u, 0x0029fe02u, 0x002b7400u,
++    0x002b7602u, 0x002c0000u, 0x002c6002u, 0x002c8000u, 0x002de007u,
++    0x002e0001u, 0x002e2f02u, 0x002e3000u, 0x002e3201u, 0x002e3c00u,
++    0x002e3d01u, 0x002e4100u, 0x002e4201u, 0x002e5002u, 0x002e5201u,
++    0x002e5e00u, 0x00300001u, 0x00300100u, 0x00300402u, 0x00300500u,
++    0x00301202u, 0x00301300u, 0x00302002u, 0x00302100u, 0x00303602u,
++    0x00303700u, 0x00324802u, 0x00326000u, 0x00327f02u, 0x00328000u,
++    0x0032b102u, 0x0032c000u, 0x0032cc02u, 0x0032d000u, 0x00337102u,
++    0x00337b00u, 0x00338002u, 0x0033e000u, 0x0033ff02u, 0x00340000u,
++    0x004dc002u, 0x004e0000u, 0x00a64004u, 0x00a66f07u, 0x00a67301u,
++    0x00a67407u, 0x00a67e01u, 0x00a67f04u, 0x00a69e07u, 0x00a6a000u,
++    0x00a70002u, 0x00a7dd00u, 0x00a7f102u, 0x00a80000u, 0x00a92e01u,
++    0x00a92f00u, 0x00ab3002u, 0x00ab6500u, 0x00ab6602u, 0x00ab6c00u,
++    0x00fb0002u, 0x00fb0700u, 0x00fe0005u, 0x00fe1001u, 0x00fe1a00u,
++    0x00fe2005u, 0x00fe2e07u, 0x00fe3001u, 0x00fe4500u, 0x00fe4701u,
++    0x00fe5300u, 0x00fe5401u, 0x00fe6202u, 0x00fe6301u, 0x00fe6402u,
++    0x00fe6700u, 0x00fe6801u, 0x00fe6902u, 0x00fe6a01u, 0x00fe6c00u,
++    0x00ff0101u, 0x00ff0402u, 0x00ff0501u, 0x00ff0b02u, 0x00ff0c01u,
++    0x00ff1002u, 0x00ff1a01u, 0x00ff1c02u, 0x00ff1f01u, 0x00ff2102u,
++    0x00ff3b01u, 0x00ff3e02u, 0x00ff3f01u, 0x00ff4002u, 0x00ff5b01u,
++    0x00ff5c02u, 0x00ff5d01u, 0x00ff5e02u, 0x00ff5f01u, 0x00ff6100u,
++    0x00ffe002u, 0x00ffe700u, 0x00ffe802u, 0x00ffef00u, 0x00fffc02u,
++    0x00fffd00u, 0x01019002u, 0x01019d00u, 0x0101d002u, 0x0101fd05u,
++    0x0101fe00u, 0x01078002u, 0x01078600u, 0x01078702u, 0x0107b100u,
++    0x0107b202u, 0x0107bb00u, 0x01cc0002u, 0x01ccfd00u, 0x01cd0002u,
++    0x01ceb400u, 0x01ceba02u, 0x01ced100u, 0x01cee002u, 0x01cef100u,
++    0x01cf0005u, 0x01cf2e00u, 0x01cf3005u, 0x01cf4700u, 0x01cf5002u,
++    0x01cfc400u, 0x01d00002u, 0x01d0f600u, 0x01d10002u, 0x01d12700u,
++    0x01d12902u, 0x01d16505u, 0x01d16a02u, 0x01d16d05u, 0x01d17300u,
++    0x01d17b05u, 0x01d18302u, 0x01d18505u, 0x01d18c02u, 0x01d1aa05u,
++    0x01d1ae02u, 0x01d1eb00u, 0x01d2c002u, 0x01d2d400u, 0x01d2e002u,
++    0x01d2f400u, 0x01d30002u, 0x01d35700u, 0x01d37202u, 0x01d37900u,
++    0x01d40002u, 0x01d45500u, 0x01d45602u, 0x01d49d00u, 0x01d49e02u,
++    0x01d4a000u, 0x01d4a202u, 0x01d4a300u, 0x01d4a502u, 0x01d4a700u,
++    0x01d4a902u, 0x01d4ad00u, 0x01d4ae02u, 0x01d4ba00u, 0x01d4bb02u,
++    0x01d4bc00u, 0x01d4bd02u, 0x01d4c400u, 0x01d4c502u, 0x01d50600u,
++    0x01d50702u, 0x01d50b00u, 0x01d50d02u, 0x01d51500u, 0x01d51602u,
++    0x01d51d00u, 0x01d51e02u, 0x01d53a00u, 0x01d53b02u, 0x01d53f00u,
++    0x01d54002u, 0x01d54500u, 0x01d54602u, 0x01d54700u, 0x01d54a02u,
++    0x01d55100u, 0x01d55202u, 0x01d6a600u, 0x01d6a802u, 0x01d7cc00u,
++    0x01d7ce02u, 0x01d80000u, 0x01df0002u, 0x01df1f00u, 0x01df2502u,
++    0x01df2b00u, 0x01e03004u, 0x01e06e00u, 0x01e08f07u, 0x01e09000u,
++    0x01ec7102u, 0x01ecb500u, 0x01ed0102u, 0x01ed3e00u, 0x01f00002u,
++    0x01f02c00u, 0x01f03002u, 0x01f09400u, 0x01f0a002u, 0x01f0af00u,
++    0x01f0b102u, 0x01f0c000u, 0x01f0c102u, 0x01f0d000u, 0x01f0d102u,
++    0x01f0f600u, 0x01f10002u, 0x01f1ae00u, 0x01f1e602u, 0x01f20000u,
++    0x01f20102u, 0x01f20300u, 0x01f21002u, 0x01f23c00u, 0x01f24002u,
++    0x01f24900u, 0x01f26002u, 0x01f26600u, 0x01f30002u, 0x01f6d900u,
++    0x01f6dc02u, 0x01f6ed00u, 0x01f6f002u, 0x01f6fd00u, 0x01f70002u,
++    0x01f7da00u, 0x01f7e002u, 0x01f7ec00u, 0x01f7f002u, 0x01f7f100u,
++    0x01f80002u, 0x01f80c00u, 0x01f81002u, 0x01f84800u, 0x01f85002u,
++    0x01f85a00u, 0x01f86002u, 0x01f88800u, 0x01f89002u, 0x01f8ae00u,
++    0x01f8b002u, 0x01f8bc00u, 0x01f8c002u, 0x01f8c200u, 0x01f8d002u,
++    0x01f8d900u, 0x01f90002u, 0x01fa5800u, 0x01fa6002u, 0x01fa6e00u,
++    0x01fa7002u, 0x01fa7d00u, 0x01fa8002u, 0x01fa8b00u, 0x01fa8e02u,
++    0x01fac700u, 0x01fac802u, 0x01fac900u, 0x01facd02u, 0x01fadd00u,
++    0x01fadf02u, 0x01faeb00u, 0x01faef02u, 0x01faf900u, 0x01fb0002u,
++    0x01fb9300u, 0x01fb9402u, 0x01fbfb00u, 0x0e010005u, 0x0e01f000u,
++};
++inline constexpr std::uint32_t kUkRuns[] = {
++    0x00000000u, 0x00000901u, 0x00000b00u, 0x00000d01u, 0x00000e00u,
++    0x00002001u, 0x00002402u, 0x00002501u, 0x00002b02u, 0x00002c01u,
++    0x00003002u, 0x00003a01u, 0x00003c02u, 0x00003f01u, 0x00004102u,
++    0x00005b01u, 0x00005e02u, 0x00005f01u, 0x00006002u, 0x00007b01u,
++    0x00007c02u, 0x00007d01u, 0x00007e02u, 0x00007f00u, 0x0000a001u,
++    0x0000a202u, 0x0000a701u, 0x0000a802u, 0x0000ab01u, 0x0000ac02u,
++    0x0000ad00u, 0x0000ae02u, 0x0000b601u, 0x0000b802u, 0x0000bb01u,
++    0x0000bc02u, 0x0000bf01u, 0x0000c002u, 0x0002ea00u, 0x0002ec02u,
++    0x00030005u, 0x00034200u, 0x00034305u, 0x00034500u, 0x00034605u,
++    0x00037000u, 0x00037e01u, 0x00037f00u, 0x00038502u, 0x00038600u,
++    0x00038701u, 0x00038800u, 0x00039402u, 0x00039500u, 0x0003a302u,
++    0x0003a400u, 0x0003a902u, 0x0003aa00u, 0x0003bc02u, 0x0003bd00u,
++    0x0003c002u, 0x0003c100u, 0x00040004u, 0x00048307u, 0x00048505u,
++    0x00048707u, 0x00048a04u, 0x00053000u, 0x00095105u, 0x00095500u,
++    0x000e3f02u, 0x000e4000u, 0x000fd502u, 0x000fd900u, 0x0010fb01u,
++    0x0010fc00u, 0x001ab005u, 0x001ade00u, 0x001ae005u, 0x001aec00u,
++    0x001c8004u, 0x001c8b00u, 0x001d0002u, 0x001d2600u, 0x001d2b04u,
++    0x001d2c02u, 0x001d5d00u, 0x001d6202u, 0x001d6600u, 0x001d6b02u,
++    0x001d7804u, 0x001d7902u, 0x001dbf00u, 0x001dc205u, 0x001dfa00u,
++    0x001dfb05u, 0x001e0002u, 0x001f0000u, 0x00200001u, 0x00200b00u,
++    0x00200d05u, 0x00200e00u, 0x00201001u, 0x00202a00u, 0x00202f01u,
++    0x00204402u, 0x00204501u, 0x00204f00u, 0x00205001u, 0x00205202u,
++    0x00205301u, 0x00205a00u, 0x00205b01u, 0x00205d00u, 0x00205e01u,
++    0x00206000u, 0x00207002u, 0x00207200u, 0x00207402u, 0x00207d01u,
++    0x00207f02u, 0x00208d01u, 0x00208f00u, 0x00209002u, 0x00209d00u,
++    0x0020a002u, 0x0020c200u, 0x0020d005u, 0x0020f100u, 0x00210002u,
++    0x00218c00u, 0x00219002u, 0x00230801u, 0x00230c02u, 0x00232901u,
++    0x00232b02u, 0x00242a00u, 0x00244002u, 0x00244b00u, 0x00246002u,
++    0x00276801u, 0x00277602u, 0x0027c501u, 0x0027c702u, 0x0027e601u,
++    0x0027f002u, 0x00280000u, 0x00290002u, 0x00298301u, 0x00299902u,
++    0x0029d801u, 0x0029dc02u, 0x0029fc01u, 0x0029fe02u, 0x002b7400u,
++    0x002b7602u, 0x002c0000u, 0x002c6002u, 0x002c8000u, 0x002de007u,
++    0x002e0001u, 0x002e2f02u, 0x002e3000u, 0x002e3201u, 0x002e3c00u,
++    0x002e3d01u, 0x002e4100u, 0x002e4201u, 0x002e5002u, 0x002e5201u,
++    0x002e5e00u, 0x00300001u, 0x00300100u, 0x00300402u, 0x00300500u,
++    0x00301202u, 0x00301300u, 0x00302002u, 0x00302100u, 0x00303602u,
++    0x00303700u, 0x00324802u, 0x00326000u, 0x00327f02u, 0x00328000u,
++    0x0032b102u, 0x0032c000u, 0x0032cc02u, 0x0032d000u, 0x00337102u,
++    0x00337b00u, 0x00338002u, 0x0033e000u, 0x0033ff02u, 0x00340000u,
++    0x004dc002u, 0x004e0000u, 0x00a64004u, 0x00a66f07u, 0x00a67301u,
++    0x00a67407u, 0x00a67e01u, 0x00a67f04u, 0x00a69e07u, 0x00a6a000u,
++    0x00a70002u, 0x00a7dd00u, 0x00a7f102u, 0x00a80000u, 0x00a92e01u,
++    0x00a92f00u, 0x00ab3002u, 0x00ab6500u, 0x00ab6602u, 0x00ab6c00u,
++    0x00fb0002u, 0x00fb0700u, 0x00fe0005u, 0x00fe1001u, 0x00fe1a00u,
++    0x00fe2005u, 0x00fe2e07u, 0x00fe3001u, 0x00fe4500u, 0x00fe4701u,
++    0x00fe5300u, 0x00fe5401u, 0x00fe6202u, 0x00fe6301u, 0x00fe6402u,
++    0x00fe6700u, 0x00fe6801u, 0x00fe6902u, 0x00fe6a01u, 0x00fe6c00u,
++    0x00ff0101u, 0x00ff0402u, 0x00ff0501u, 0x00ff0b02u, 0x00ff0c01u,
++    0x00ff1002u, 0x00ff1a01u, 0x00ff1c02u, 0x00ff1f01u, 0x00ff2102u,
++    0x00ff3b01u, 0x00ff3e02u, 0x00ff3f01u, 0x00ff4002u, 0x00ff5b01u,
++    0x00ff5c02u, 0x00ff5d01u, 0x00ff5e02u, 0x00ff5f01u, 0x00ff6100u,
++    0x00ffe002u, 0x00ffe700u, 0x00ffe802u, 0x00ffef00u, 0x00fffc02u,
++    0x00fffd00u, 0x01019002u, 0x01019d00u, 0x0101d002u, 0x0101fd05u,
++    0x0101fe00u, 0x01078002u, 0x01078600u, 0x01078702u, 0x0107b100u,
++    0x0107b202u, 0x0107bb00u, 0x01cc0002u, 0x01ccfd00u, 0x01cd0002u,
++    0x01ceb400u, 0x01ceba02u, 0x01ced100u, 0x01cee002u, 0x01cef100u,
++    0x01cf0005u, 0x01cf2e00u, 0x01cf3005u, 0x01cf4700u, 0x01cf5002u,
++    0x01cfc400u, 0x01d00002u, 0x01d0f600u, 0x01d10002u, 0x01d12700u,
++    0x01d12902u, 0x01d16505u, 0x01d16a02u, 0x01d16d05u, 0x01d17300u,
++    0x01d17b05u, 0x01d18302u, 0x01d18505u, 0x01d18c02u, 0x01d1aa05u,
++    0x01d1ae02u, 0x01d1eb00u, 0x01d2c002u, 0x01d2d400u, 0x01d2e002u,
++    0x01d2f400u, 0x01d30002u, 0x01d35700u, 0x01d37202u, 0x01d37900u,
++    0x01d40002u, 0x01d45500u, 0x01d45602u, 0x01d49d00u, 0x01d49e02u,
++    0x01d4a000u, 0x01d4a202u, 0x01d4a300u, 0x01d4a502u, 0x01d4a700u,
++    0x01d4a902u, 0x01d4ad00u, 0x01d4ae02u, 0x01d4ba00u, 0x01d4bb02u,
++    0x01d4bc00u, 0x01d4bd02u, 0x01d4c400u, 0x01d4c502u, 0x01d50600u,
++    0x01d50702u, 0x01d50b00u, 0x01d50d02u, 0x01d51500u, 0x01d51602u,
++    0x01d51d00u, 0x01d51e02u, 0x01d53a00u, 0x01d53b02u, 0x01d53f00u,
++    0x01d54002u, 0x01d54500u, 0x01d54602u, 0x01d54700u, 0x01d54a02u,
++    0x01d55100u, 0x01d55202u, 0x01d6a600u, 0x01d6a802u, 0x01d7cc00u,
++    0x01d7ce02u, 0x01d80000u, 0x01df0002u, 0x01df1f00u, 0x01df2502u,
++    0x01df2b00u, 0x01e03004u, 0x01e06e00u, 0x01e08f07u, 0x01e09000u,
++    0x01ec7102u, 0x01ecb500u, 0x01ed0102u, 0x01ed3e00u, 0x01f00002u,
++    0x01f02c00u, 0x01f03002u, 0x01f09400u, 0x01f0a002u, 0x01f0af00u,
++    0x01f0b102u, 0x01f0c000u, 0x01f0c102u, 0x01f0d000u, 0x01f0d102u,
++    0x01f0f600u, 0x01f10002u, 0x01f1ae00u, 0x01f1e602u, 0x01f20000u,
++    0x01f20102u, 0x01f20300u, 0x01f21002u, 0x01f23c00u, 0x01f24002u,
++    0x01f24900u, 0x01f26002u, 0x01f26600u, 0x01f30002u, 0x01f6d900u,
++    0x01f6dc02u, 0x01f6ed00u, 0x01f6f002u, 0x01f6fd00u, 0x01f70002u,
++    0x01f7da00u, 0x01f7e002u, 0x01f7ec00u, 0x01f7f002u, 0x01f7f100u,
++    0x01f80002u, 0x01f80c00u, 0x01f81002u, 0x01f84800u, 0x01f85002u,
++    0x01f85a00u, 0x01f86002u, 0x01f88800u, 0x01f89002u, 0x01f8ae00u,
++    0x01f8b002u, 0x01f8bc00u, 0x01f8c002u, 0x01f8c200u, 0x01f8d002u,
++    0x01f8d900u, 0x01f90002u, 0x01fa5800u, 0x01fa6002u, 0x01fa6e00u,
++    0x01fa7002u, 0x01fa7d00u, 0x01fa8002u, 0x01fa8b00u, 0x01fa8e02u,
++    0x01fac700u, 0x01fac802u, 0x01fac900u, 0x01facd02u, 0x01fadd00u,
++    0x01fadf02u, 0x01faeb00u, 0x01faef02u, 0x01faf900u, 0x01fb0002u,
++    0x01fb9300u, 0x01fb9402u, 0x01fbfb00u, 0x0e010005u, 0x0e01f000u,
++};
++inline constexpr std::uint32_t kSrCyrlRuns[] = {
++    0x00000000u, 0x00000901u, 0x00000b00u, 0x00000d01u, 0x00000e00u,
++    0x00002001u, 0x00002402u, 0x00002501u, 0x00002b02u, 0x00002c01u,
++    0x00003002u, 0x00003a01u, 0x00003c02u, 0x00003f01u, 0x00004102u,
++    0x00005b01u, 0x00005e02u, 0x00005f01u, 0x00006002u, 0x00007b01u,
++    0x00007c02u, 0x00007d01u, 0x00007e02u, 0x00007f00u, 0x0000a001u,
++    0x0000a202u, 0x0000a701u, 0x0000a802u, 0x0000ab01u, 0x0000ac02u,
++    0x0000ad00u, 0x0000ae02u, 0x0000b601u, 0x0000b802u, 0x0000bb01u,
++    0x0000bc02u, 0x0000bf01u, 0x0000c002u, 0x0002ea00u, 0x0002ec02u,
++    0x00030005u, 0x00034200u, 0x00034305u, 0x00034500u, 0x00034605u,
++    0x00037000u, 0x00037e01u, 0x00037f00u, 0x00038502u, 0x00038600u,
++    0x00038701u, 0x00038800u, 0x00039402u, 0x00039500u, 0x0003a302u,
++    0x0003a400u, 0x0003a902u, 0x0003aa00u, 0x0003bc02u, 0x0003bd00u,
++    0x0003c002u, 0x0003c100u, 0x00040004u, 0x00048307u, 0x00048505u,
++    0x00048707u, 0x00048a04u, 0x00053000u, 0x00095105u, 0x00095500u,
++    0x000e3f02u, 0x000e4000u, 0x000fd502u, 0x000fd900u, 0x0010fb01u,
++    0x0010fc00u, 0x001ab005u, 0x001ade00u, 0x001ae005u, 0x001aec00u,
++    0x001c8004u, 0x001c8b00u, 0x001d0002u, 0x001d2600u, 0x001d2b04u,
++    0x001d2c02u, 0x001d5d00u, 0x001d6202u, 0x001d6600u, 0x001d6b02u,
++    0x001d7804u, 0x001d7902u, 0x001dbf00u, 0x001dc205u, 0x001dfa00u,
++    0x001dfb05u, 0x001e0002u, 0x001f0000u, 0x00200001u, 0x00200b00u,
++    0x00200d05u, 0x00200e00u, 0x00201001u, 0x00202a00u, 0x00202f01u,
++    0x00204402u, 0x00204501u, 0x00204f00u, 0x00205001u, 0x00205202u,
++    0x00205301u, 0x00205a00u, 0x00205b01u, 0x00205d00u, 0x00205e01u,
++    0x00206000u, 0x00207002u, 0x00207200u, 0x00207402u, 0x00207d01u,
++    0x00207f02u, 0x00208d01u, 0x00208f00u, 0x00209002u, 0x00209d00u,
++    0x0020a002u, 0x0020c200u, 0x0020d005u, 0x0020f100u, 0x00210002u,
++    0x00218c00u, 0x00219002u, 0x00230801u, 0x00230c02u, 0x00232901u,
++    0x00232b02u, 0x00242a00u, 0x00244002u, 0x00244b00u, 0x00246002u,
++    0x00276801u, 0x00277602u, 0x0027c501u, 0x0027c702u, 0x0027e601u,
++    0x0027f002u, 0x00280000u, 0x00290002u, 0x00298301u, 0x00299902u,
++    0x0029d801u, 0x0029dc02u, 0x0029fc01u, 0x0029fe02u, 0x002b7400u,
++    0x002b7602u, 0x002c0000u, 0x002c6002u, 0x002c8000u, 0x002de007u,
++    0x002e0001u, 0x002e2f02u, 0x002e3000u, 0x002e3201u, 0x002e3c00u,
++    0x002e3d01u, 0x002e4100u, 0x002e4201u, 0x002e5002u, 0x002e5201u,
++    0x002e5e00u, 0x00300001u, 0x00300100u, 0x00300402u, 0x00300500u,
++    0x00301202u, 0x00301300u, 0x00302002u, 0x00302100u, 0x00303602u,
++    0x00303700u, 0x00324802u, 0x00326000u, 0x00327f02u, 0x00328000u,
++    0x0032b102u, 0x0032c000u, 0x0032cc02u, 0x0032d000u, 0x00337102u,
++    0x00337b00u, 0x00338002u, 0x0033e000u, 0x0033ff02u, 0x00340000u,
++    0x004dc002u, 0x004e0000u, 0x00a64004u, 0x00a66f07u, 0x00a67301u,
++    0x00a67407u, 0x00a67e01u, 0x00a67f04u, 0x00a69e07u, 0x00a6a000u,
++    0x00a70002u, 0x00a7dd00u, 0x00a7f102u, 0x00a80000u, 0x00a92e01u,
++    0x00a92f00u, 0x00ab3002u, 0x00ab6500u, 0x00ab6602u, 0x00ab6c00u,
++    0x00fb0002u, 0x00fb0700u, 0x00fe0005u, 0x00fe1001u, 0x00fe1a00u,
++    0x00fe2005u, 0x00fe2e07u, 0x00fe3001u, 0x00fe4500u, 0x00fe4701u,
++    0x00fe5300u, 0x00fe5401u, 0x00fe6202u, 0x00fe6301u, 0x00fe6402u,
++    0x00fe6700u, 0x00fe6801u, 0x00fe6902u, 0x00fe6a01u, 0x00fe6c00u,
++    0x00ff0101u, 0x00ff0402u, 0x00ff0501u, 0x00ff0b02u, 0x00ff0c01u,
++    0x00ff1002u, 0x00ff1a01u, 0x00ff1c02u, 0x00ff1f01u, 0x00ff2102u,
++    0x00ff3b01u, 0x00ff3e02u, 0x00ff3f01u, 0x00ff4002u, 0x00ff5b01u,
++    0x00ff5c02u, 0x00ff5d01u, 0x00ff5e02u, 0x00ff5f01u, 0x00ff6100u,
++    0x00ffe002u, 0x00ffe700u, 0x00ffe802u, 0x00ffef00u, 0x00fffc02u,
++    0x00fffd00u, 0x01019002u, 0x01019d00u, 0x0101d002u, 0x0101fd05u,
++    0x0101fe00u, 0x01078002u, 0x01078600u, 0x01078702u, 0x0107b100u,
++    0x0107b202u, 0x0107bb00u, 0x01cc0002u, 0x01ccfd00u, 0x01cd0002u,
++    0x01ceb400u, 0x01ceba02u, 0x01ced100u, 0x01cee002u, 0x01cef100u,
++    0x01cf0005u, 0x01cf2e00u, 0x01cf3005u, 0x01cf4700u, 0x01cf5002u,
++    0x01cfc400u, 0x01d00002u, 0x01d0f600u, 0x01d10002u, 0x01d12700u,
++    0x01d12902u, 0x01d16505u, 0x01d16a02u, 0x01d16d05u, 0x01d17300u,
++    0x01d17b05u, 0x01d18302u, 0x01d18505u, 0x01d18c02u, 0x01d1aa05u,
++    0x01d1ae02u, 0x01d1eb00u, 0x01d2c002u, 0x01d2d400u, 0x01d2e002u,
++    0x01d2f400u, 0x01d30002u, 0x01d35700u, 0x01d37202u, 0x01d37900u,
++    0x01d40002u, 0x01d45500u, 0x01d45602u, 0x01d49d00u, 0x01d49e02u,
++    0x01d4a000u, 0x01d4a202u, 0x01d4a300u, 0x01d4a502u, 0x01d4a700u,
++    0x01d4a902u, 0x01d4ad00u, 0x01d4ae02u, 0x01d4ba00u, 0x01d4bb02u,
++    0x01d4bc00u, 0x01d4bd02u, 0x01d4c400u, 0x01d4c502u, 0x01d50600u,
++    0x01d50702u, 0x01d50b00u, 0x01d50d02u, 0x01d51500u, 0x01d51602u,
++    0x01d51d00u, 0x01d51e02u, 0x01d53a00u, 0x01d53b02u, 0x01d53f00u,
++    0x01d54002u, 0x01d54500u, 0x01d54602u, 0x01d54700u, 0x01d54a02u,
++    0x01d55100u, 0x01d55202u, 0x01d6a600u, 0x01d6a802u, 0x01d7cc00u,
++    0x01d7ce02u, 0x01d80000u, 0x01df0002u, 0x01df1f00u, 0x01df2502u,
++    0x01df2b00u, 0x01e03004u, 0x01e06e00u, 0x01e08f07u, 0x01e09000u,
++    0x01ec7102u, 0x01ecb500u, 0x01ed0102u, 0x01ed3e00u, 0x01f00002u,
++    0x01f02c00u, 0x01f03002u, 0x01f09400u, 0x01f0a002u, 0x01f0af00u,
++    0x01f0b102u, 0x01f0c000u, 0x01f0c102u, 0x01f0d000u, 0x01f0d102u,
++    0x01f0f600u, 0x01f10002u, 0x01f1ae00u, 0x01f1e602u, 0x01f20000u,
++    0x01f20102u, 0x01f20300u, 0x01f21002u, 0x01f23c00u, 0x01f24002u,
++    0x01f24900u, 0x01f26002u, 0x01f26600u, 0x01f30002u, 0x01f6d900u,
++    0x01f6dc02u, 0x01f6ed00u, 0x01f6f002u, 0x01f6fd00u, 0x01f70002u,
++    0x01f7da00u, 0x01f7e002u, 0x01f7ec00u, 0x01f7f002u, 0x01f7f100u,
++    0x01f80002u, 0x01f80c00u, 0x01f81002u, 0x01f84800u, 0x01f85002u,
++    0x01f85a00u, 0x01f86002u, 0x01f88800u, 0x01f89002u, 0x01f8ae00u,
++    0x01f8b002u, 0x01f8bc00u, 0x01f8c002u, 0x01f8c200u, 0x01f8d002u,
++    0x01f8d900u, 0x01f90002u, 0x01fa5800u, 0x01fa6002u, 0x01fa6e00u,
++    0x01fa7002u, 0x01fa7d00u, 0x01fa8002u, 0x01fa8b00u, 0x01fa8e02u,
++    0x01fac700u, 0x01fac802u, 0x01fac900u, 0x01facd02u, 0x01fadd00u,
++    0x01fadf02u, 0x01faeb00u, 0x01faef02u, 0x01faf900u, 0x01fb0002u,
++    0x01fb9300u, 0x01fb9402u, 0x01fbfb00u, 0x0e010005u, 0x0e01f000u,
++};
++inline constexpr std::uint32_t kRuStrictScriptRuns[] = {
++    0x00000000u, 0x00000901u, 0x00000b00u, 0x00000d01u, 0x00000e00u,
++    0x00002001u, 0x00002402u, 0x00002501u, 0x00002b02u, 0x00002c01u,
++    0x00003002u, 0x00003a01u, 0x00003c02u, 0x00003f01u, 0x00004100u,
++    0x00005b01u, 0x00005e02u, 0x00005f01u, 0x00006002u, 0x00006100u,
++    0x00007b01u, 0x00007c02u, 0x00007d01u, 0x00007e02u, 0x00007f00u,
++    0x0000a001u, 0x0000a202u, 0x0000a701u, 0x0000a802u, 0x0000aa00u,
++    0x0000ab01u, 0x0000ac02u, 0x0000ad00u, 0x0000ae02u, 0x0000b601u,
++    0x0000b700u, 0x0000b802u, 0x0000ba00u, 0x0000bb01u, 0x0000bc02u,
++    0x0000bf01u, 0x0000c000u, 0x0000d702u, 0x0000d800u, 0x0000f702u,
++    0x0000f800u, 0x0002b902u, 0x0002c700u, 0x0002c802u, 0x0002c900u,
++    0x0002cc02u, 0x0002cd00u, 0x0002ce02u, 0x0002d700u, 0x0002d802u,
++    0x0002d900u, 0x0002da02u, 0x0002e000u, 0x0002e502u, 0x0002ea00u,
++    0x0002ec02u, 0x00030005u, 0x00030300u, 0x00030405u, 0x00030500u,
++    0x00030605u, 0x00030700u, 0x00030805u, 0x00030900u, 0x00030b05u,
++    0x00030c00u, 0x00030f05u, 0x00031000u, 0x00031105u, 0x00031300u,
++    0x00031405u, 0x00032300u, 0x00032605u, 0x00032d00u, 0x00032f05u,
++    0x00033000u, 0x00033205u, 0x00034200u, 0x00034305u, 0x00034500u,
++    0x00034605u, 0x00035800u, 0x00035905u, 0x00035e00u, 0x00035f05u,
++    0x00036300u, 0x00037e01u, 0x00037f00u, 0x00038502u, 0x00038600u,
++    0x00038701u, 0x00038800u, 0x00039402u, 0x00039500u, 0x0003a302u,
++    0x0003a400u, 0x0003a902u, 0x0003aa00u, 0x0003bc02u, 0x0003bd00u,
++    0x0003c002u, 0x0003c100u, 0x00040004u, 0x00048307u, 0x00048505u,
++    0x00048707u, 0x00048a04u, 0x00053000u, 0x00095305u, 0x00095500u,
++    0x000e3f02u, 0x000e4000u, 0x000fd502u, 0x000fd900u, 0x001ab005u,
++    0x001ade00u, 0x001ae005u, 0x001aec00u, 0x001c8004u, 0x001c8b00u,
++    0x001d2b04u, 0x001d2c00u, 0x001d7804u, 0x001d7900u, 0x001dc205u,
++    0x001dfa00u, 0x001dfb05u, 0x001e0000u, 0x00200001u, 0x00200b00u,
++    0x00200d05u, 0x00200e00u, 0x00201001u, 0x00202a00u, 0x00203001u,
++    0x00204402u, 0x00204501u, 0x00204f00u, 0x00205001u, 0x00205202u,
++    0x00205301u, 0x00205a00u, 0x00205b01u, 0x00205d00u, 0x00205e01u,
++    0x00206000u, 0x00207002u, 0x00207100u, 0x00207402u, 0x00207d01u,
++    0x00207f00u, 0x00208002u, 0x00208d01u, 0x00208f00u, 0x0020a002u,
++    0x0020c200u, 0x0020d005u, 0x0020f000u, 0x00210002u, 0x00212a00u,
++    0x00212c02u, 0x00213200u, 0x00213302u, 0x00214e00u, 0x00214f02u,
++    0x00216000u, 0x00218902u, 0x00218c00u, 0x00219002u, 0x00230801u,
++    0x00230c02u, 0x00232901u, 0x00232b02u, 0x00242a00u, 0x00244002u,
++    0x00244b00u, 0x00246002u, 0x00276801u, 0x00277602u, 0x0027c501u,
++    0x0027c702u, 0x0027e601u, 0x0027f002u, 0x00280000u, 0x00290002u,
++    0x00298301u, 0x00299902u, 0x0029d801u, 0x0029dc02u, 0x0029fc01u,
++    0x0029fe02u, 0x002b7400u, 0x002b7602u, 0x002c0000u, 0x002de007u,
++    0x002e0001u, 0x002e1700u, 0x002e1801u, 0x002e2f02u, 0x002e3000u,
++    0x002e3201u, 0x002e3c00u, 0x002e3d01u, 0x002e4100u, 0x002e4201u,
++    0x002e5002u, 0x002e5201u, 0x002e5e00u, 0x00300001u, 0x00300100u,
++    0x00300402u, 0x00300500u, 0x00301202u, 0x00301300u, 0x00302002u,
++    0x00302100u, 0x00303602u, 0x00303700u, 0x00324802u, 0x00326000u,
++    0x00327f02u, 0x00328000u, 0x0032b102u, 0x0032c000u, 0x0032cc02u,
++    0x0032d000u, 0x00337102u, 0x00337b00u, 0x00338002u, 0x0033e000u,
++    0x0033ff02u, 0x00340000u, 0x004dc002u, 0x004e0000u, 0x00a64004u,
++    0x00a66f07u, 0x00a67301u, 0x00a67407u, 0x00a67e01u, 0x00a67f04u,
++    0x00a69e07u, 0x00a6a000u, 0x00a70802u, 0x00a72200u, 0x00a78802u,
++    0x00a78b00u, 0x00ab5b02u, 0x00ab5c00u, 0x00ab6a02u, 0x00ab6c00u,
++    0x00fe0005u, 0x00fe1001u, 0x00fe1a00u, 0x00fe2005u, 0x00fe2e07u,
++    0x00fe3001u, 0x00fe4500u, 0x00fe4701u, 0x00fe5300u, 0x00fe5401u,
++    0x00fe6202u, 0x00fe6301u, 0x00fe6402u, 0x00fe6700u, 0x00fe6801u,
++    0x00fe6902u, 0x00fe6a01u, 0x00fe6c00u, 0x00ff0101u, 0x00ff0402u,
++    0x00ff0501u, 0x00ff0b02u, 0x00ff0c01u, 0x00ff1002u, 0x00ff1a01u,
++    0x00ff1c02u, 0x00ff1f01u, 0x00ff2100u, 0x00ff3b01u, 0x00ff3e02u,
++    0x00ff3f01u, 0x00ff4002u, 0x00ff4100u, 0x00ff5b01u, 0x00ff5c02u,
++    0x00ff5d01u, 0x00ff5e02u, 0x00ff5f01u, 0x00ff6100u, 0x00ffe002u,
++    0x00ffe700u, 0x00ffe802u, 0x00ffef00u, 0x00fffc02u, 0x00fffd00u,
++    0x01019002u, 0x01019d00u, 0x0101d002u, 0x0101fd05u, 0x0101fe00u,
++    0x01cc0002u, 0x01ccfd00u, 0x01cd0002u, 0x01ceb400u, 0x01ceba02u,
++    0x01ced100u, 0x01cee002u, 0x01cef100u, 0x01cf0005u, 0x01cf2e00u,
++    0x01cf3005u, 0x01cf4700u, 0x01cf5002u, 0x01cfc400u, 0x01d00002u,
++    0x01d0f600u, 0x01d10002u, 0x01d12700u, 0x01d12902u, 0x01d16505u,
++    0x01d16a02u, 0x01d16d05u, 0x01d17300u, 0x01d17b05u, 0x01d18302u,
++    0x01d18505u, 0x01d18c02u, 0x01d1aa05u, 0x01d1ae02u, 0x01d1eb00u,
++    0x01d2c002u, 0x01d2d400u, 0x01d2e002u, 0x01d2f400u, 0x01d30002u,
++    0x01d35700u, 0x01d37202u, 0x01d37900u, 0x01d40002u, 0x01d45500u,
++    0x01d45602u, 0x01d49d00u, 0x01d49e02u, 0x01d4a000u, 0x01d4a202u,
++    0x01d4a300u, 0x01d4a502u, 0x01d4a700u, 0x01d4a902u, 0x01d4ad00u,
++    0x01d4ae02u, 0x01d4ba00u, 0x01d4bb02u, 0x01d4bc00u, 0x01d4bd02u,
++    0x01d4c400u, 0x01d4c502u, 0x01d50600u, 0x01d50702u, 0x01d50b00u,
++    0x01d50d02u, 0x01d51500u, 0x01d51602u, 0x01d51d00u, 0x01d51e02u,
++    0x01d53a00u, 0x01d53b02u, 0x01d53f00u, 0x01d54002u, 0x01d54500u,
++    0x01d54602u, 0x01d54700u, 0x01d54a02u, 0x01d55100u, 0x01d55202u,
++    0x01d6a600u, 0x01d6a802u, 0x01d7cc00u, 0x01d7ce02u, 0x01d80000u,
++    0x01e03004u, 0x01e06e00u, 0x01e08f07u, 0x01e09000u, 0x01ec7102u,
++    0x01ecb500u, 0x01ed0102u, 0x01ed3e00u, 0x01f00002u, 0x01f02c00u,
++    0x01f03002u, 0x01f09400u, 0x01f0a002u, 0x01f0af00u, 0x01f0b102u,
++    0x01f0c000u, 0x01f0c102u, 0x01f0d000u, 0x01f0d102u, 0x01f0f600u,
++    0x01f10002u, 0x01f1ae00u, 0x01f1e602u, 0x01f20000u, 0x01f20102u,
++    0x01f20300u, 0x01f21002u, 0x01f23c00u, 0x01f24002u, 0x01f24900u,
++    0x01f26002u, 0x01f26600u, 0x01f30002u, 0x01f6d900u, 0x01f6dc02u,
++    0x01f6ed00u, 0x01f6f002u, 0x01f6fd00u, 0x01f70002u, 0x01f7da00u,
++    0x01f7e002u, 0x01f7ec00u, 0x01f7f002u, 0x01f7f100u, 0x01f80002u,
++    0x01f80c00u, 0x01f81002u, 0x01f84800u, 0x01f85002u, 0x01f85a00u,
++    0x01f86002u, 0x01f88800u, 0x01f89002u, 0x01f8ae00u, 0x01f8b002u,
++    0x01f8bc00u, 0x01f8c002u, 0x01f8c200u, 0x01f8d002u, 0x01f8d900u,
++    0x01f90002u, 0x01fa5800u, 0x01fa6002u, 0x01fa6e00u, 0x01fa7002u,
++    0x01fa7d00u, 0x01fa8002u, 0x01fa8b00u, 0x01fa8e02u, 0x01fac700u,
++    0x01fac802u, 0x01fac900u, 0x01facd02u, 0x01fadd00u, 0x01fadf02u,
++    0x01faeb00u, 0x01faef02u, 0x01faf900u, 0x01fb0002u, 0x01fb9300u,
++    0x01fb9402u, 0x01fbfb00u, 0x0e010005u, 0x0e01f000u,
++};
++inline constexpr std::uint32_t kJaRuns[] = {
++    0x00000000u, 0x00000901u, 0x00000b00u, 0x00000d01u, 0x00000e00u,
++    0x00002001u, 0x00002402u, 0x00002501u, 0x00002b02u, 0x00002c01u,
++    0x00003002u, 0x00003a01u, 0x00003c02u, 0x00003f01u, 0x00004102u,
++    0x00005b01u, 0x00005e02u, 0x00005f01u, 0x00006002u, 0x00007b01u,
++    0x00007c02u, 0x00007d01u, 0x00007e02u, 0x00007f00u, 0x0000a001u,
++    0x0000a202u, 0x0000a701u, 0x0000a802u, 0x0000ab01u, 0x0000ac02u,
++    0x0000ad00u, 0x0000ae02u, 0x0000b601u, 0x0000b802u, 0x0000bb01u,
++    0x0000bc02u, 0x0000bf01u, 0x0000c002u, 0x0002ea00u, 0x0002ec02u,
++    0x00030005u, 0x00034200u, 0x00034305u, 0x00034500u, 0x00034605u,
++    0x00037000u, 0x00037e01u, 0x00037f00u, 0x00038502u, 0x00038600u,
++    0x00038701u, 0x00038800u, 0x00039402u, 0x00039500u, 0x0003a302u,
++    0x0003a400u, 0x0003a902u, 0x0003aa00u, 0x0003bc02u, 0x0003bd00u,
++    0x0003c002u, 0x0003c100u, 0x00048505u, 0x00048700u, 0x00095105u,
++    0x00095500u, 0x000e3f02u, 0x000e4000u, 0x000fd502u, 0x000fd900u,
++    0x0010fb01u, 0x0010fc00u, 0x001ab005u, 0x001ade00u, 0x001ae005u,
++    0x001aec00u, 0x001d0002u, 0x001d2600u, 0x001d2c02u, 0x001d5d00u,
++    0x001d6202u, 0x001d6600u, 0x001d6b02u, 0x001d7800u, 0x001d7902u,
++    0x001dbf00u, 0x001dc205u, 0x001dfa00u, 0x001dfb05u, 0x001e0002u,
++    0x001f0000u, 0x00200001u, 0x00200b00u, 0x00200d05u, 0x00200e00u,
++    0x00201001u, 0x00202a00u, 0x00202f01u, 0x00204402u, 0x00204501u,
++    0x00204f00u, 0x00205001u, 0x00205202u, 0x00205301u, 0x00205a00u,
++    0x00205b01u, 0x00205d00u, 0x00205e01u, 0x00206000u, 0x00207002u,
++    0x00207200u, 0x00207402u, 0x00207d01u, 0x00207f02u, 0x00208d01u,
++    0x00208f00u, 0x00209002u, 0x00209d00u, 0x0020a002u, 0x0020c200u,
++    0x0020d005u, 0x0020f100u, 0x00210002u, 0x00218c00u, 0x00219002u,
++    0x00230801u, 0x00230c02u, 0x00232901u, 0x00232b02u, 0x00242a00u,
++    0x00244002u, 0x00244b00u, 0x00246002u, 0x00276801u, 0x00277602u,
++    0x0027c501u, 0x0027c702u, 0x0027e601u, 0x0027f002u, 0x00280000u,
++    0x00290002u, 0x00298301u, 0x00299902u, 0x0029d801u, 0x0029dc02u,
++    0x0029fc01u, 0x0029fe02u, 0x002b7400u, 0x002b7602u, 0x002c0000u,
++    0x002c6002u, 0x002c8000u, 0x002e0001u, 0x002e2f02u, 0x002e3000u,
++    0x002e3201u, 0x002e3c00u, 0x002e3d01u, 0x002e4100u, 0x002e4201u,
++    0x002e4300u, 0x002e4401u, 0x002e5002u, 0x002e5201u, 0x002e5e00u,
++    0x002e8002u, 0x002e9a00u, 0x002e9b02u, 0x002ef400u, 0x002f0002u,
++    0x002fd600u, 0x00300001u, 0x00300402u, 0x00300801u, 0x00301202u,
++    0x00301401u, 0x00302002u, 0x00302a05u, 0x00302e00u, 0x00303001u,
++    0x00303102u, 0x00303d01u, 0x00303e02u, 0x00304000u, 0x00304103u,
++    0x00309700u, 0x00309906u, 0x00309b02u, 0x00309d03u, 0x0030a001u,
++    0x0030a103u, 0x0030fb01u, 0x0030fc02u, 0x0030fd03u, 0x00310000u,
++    0x00319002u, 0x0031a000u, 0x0031f003u, 0x00320000u, 0x00322002u,
++    0x00326000u, 0x00327f02u, 0x0032d003u, 0x0032ff02u, 0x00330003u,
++    0x00335802u, 0x00a00000u, 0x00a70002u, 0x00a7dd00u, 0x00a7f102u,
++    0x00a80000u, 0x00a92e01u, 0x00a92f00u, 0x00ab3002u, 0x00ab6500u,
++    0x00ab6602u, 0x00ab6c00u, 0x00f90002u, 0x00fa6e00u, 0x00fa7002u,
++    0x00fada00u, 0x00fb0002u, 0x00fb0700u, 0x00fe0005u, 0x00fe1001u,
++    0x00fe1a00u, 0x00fe2005u, 0x00fe2e00u, 0x00fe3001u, 0x00fe5300u,
++    0x00fe5401u, 0x00fe6202u, 0x00fe6301u, 0x00fe6402u, 0x00fe6700u,
++    0x00fe6801u, 0x00fe6902u, 0x00fe6a01u, 0x00fe6c00u, 0x00ff0101u,
++    0x00ff0402u, 0x00ff0501u, 0x00ff0b02u, 0x00ff0c01u, 0x00ff1002u,
++    0x00ff1a01u, 0x00ff1c02u, 0x00ff1f01u, 0x00ff2102u, 0x00ff3b01u,
++    0x00ff3e02u, 0x00ff3f01u, 0x00ff4002u, 0x00ff5b01u, 0x00ff5c02u,
++    0x00ff5d01u, 0x00ff5e02u, 0x00ff5f01u, 0x00ff6603u, 0x00ff7002u,
++    0x00ff7103u, 0x00ff9e02u, 0x00ffa000u, 0x00ffe002u, 0x00ffe700u,
++    0x00ffe802u, 0x00ffef00u, 0x00fffc02u, 0x00fffd00u, 0x01019002u,
++    0x01019d00u, 0x0101d002u, 0x0101fd05u, 0x0101fe00u, 0x01078002u,
++    0x01078600u, 0x01078702u, 0x0107b100u, 0x0107b202u, 0x0107bb00u,
++    0x016fe201u, 0x016fe302u, 0x016fe400u, 0x016ff005u, 0x016ff202u,
++    0x016ff700u, 0x01aff003u, 0x01aff400u, 0x01aff503u, 0x01affc00u,
++    0x01affd03u, 0x01afff00u, 0x01b00003u, 0x01b12300u, 0x01b13203u,
++    0x01b13300u, 0x01b15003u, 0x01b15300u, 0x01b15503u, 0x01b15600u,
++    0x01b16403u, 0x01b16800u, 0x01cc0002u, 0x01ccfd00u, 0x01cd0002u,
++    0x01ceb400u, 0x01ceba02u, 0x01ced100u, 0x01cee002u, 0x01cef100u,
++    0x01cf0005u, 0x01cf2e00u, 0x01cf3005u, 0x01cf4700u, 0x01cf5002u,
++    0x01cfc400u, 0x01d00002u, 0x01d0f600u, 0x01d10002u, 0x01d12700u,
++    0x01d12902u, 0x01d16505u, 0x01d16a02u, 0x01d16d05u, 0x01d17300u,
++    0x01d17b05u, 0x01d18302u, 0x01d18505u, 0x01d18c02u, 0x01d1aa05u,
++    0x01d1ae02u, 0x01d1eb00u, 0x01d2c002u, 0x01d2d400u, 0x01d2e002u,
++    0x01d2f400u, 0x01d30002u, 0x01d35700u, 0x01d36002u, 0x01d37900u,
++    0x01d40002u, 0x01d45500u, 0x01d45602u, 0x01d49d00u, 0x01d49e02u,
++    0x01d4a000u, 0x01d4a202u, 0x01d4a300u, 0x01d4a502u, 0x01d4a700u,
++    0x01d4a902u, 0x01d4ad00u, 0x01d4ae02u, 0x01d4ba00u, 0x01d4bb02u,
++    0x01d4bc00u, 0x01d4bd02u, 0x01d4c400u, 0x01d4c502u, 0x01d50600u,
++    0x01d50702u, 0x01d50b00u, 0x01d50d02u, 0x01d51500u, 0x01d51602u,
++    0x01d51d00u, 0x01d51e02u, 0x01d53a00u, 0x01d53b02u, 0x01d53f00u,
++    0x01d54002u, 0x01d54500u, 0x01d54602u, 0x01d54700u, 0x01d54a02u,
++    0x01d55100u, 0x01d55202u, 0x01d6a600u, 0x01d6a802u, 0x01d7cc00u,
++    0x01d7ce02u, 0x01d80000u, 0x01df0002u, 0x01df1f00u, 0x01df2502u,
++    0x01df2b00u, 0x01ec7102u, 0x01ecb500u, 0x01ed0102u, 0x01ed3e00u,
++    0x01f00002u, 0x01f02c00u, 0x01f03002u, 0x01f09400u, 0x01f0a002u,
++    0x01f0af00u, 0x01f0b102u, 0x01f0c000u, 0x01f0c102u, 0x01f0d000u,
++    0x01f0d102u, 0x01f0f600u, 0x01f10002u, 0x01f1ae00u, 0x01f1e602u,
++    0x01f20003u, 0x01f20102u, 0x01f20300u, 0x01f21002u, 0x01f23c00u,
++    0x01f24002u, 0x01f24900u, 0x01f25002u, 0x01f25200u, 0x01f26002u,
++    0x01f26600u, 0x01f30002u, 0x01f6d900u, 0x01f6dc02u, 0x01f6ed00u,
++    0x01f6f002u, 0x01f6fd00u, 0x01f70002u, 0x01f7da00u, 0x01f7e002u,
++    0x01f7ec00u, 0x01f7f002u, 0x01f7f100u, 0x01f80002u, 0x01f80c00u,
++    0x01f81002u, 0x01f84800u, 0x01f85002u, 0x01f85a00u, 0x01f86002u,
++    0x01f88800u, 0x01f89002u, 0x01f8ae00u, 0x01f8b002u, 0x01f8bc00u,
++    0x01f8c002u, 0x01f8c200u, 0x01f8d002u, 0x01f8d900u, 0x01f90002u,
++    0x01fa5800u, 0x01fa6002u, 0x01fa6e00u, 0x01fa7002u, 0x01fa7d00u,
++    0x01fa8002u, 0x01fa8b00u, 0x01fa8e02u, 0x01fac700u, 0x01fac802u,
++    0x01fac900u, 0x01facd02u, 0x01fadd00u, 0x01fadf02u, 0x01faeb00u,
++    0x01faef02u, 0x01faf900u, 0x01fb0002u, 0x01fb9300u, 0x01fb9402u,
++    0x01fbfb00u, 0x02000002u, 0x02a6e000u, 0x02a70002u, 0x02b81e00u,
++    0x02b82002u, 0x02ceae00u, 0x02ceb002u, 0x02ebe100u, 0x02ebf002u,
++    0x02ee5e00u, 0x02f80002u, 0x02fa1e00u, 0x03000002u, 0x03134b00u,
++    0x03135002u, 0x03347a00u, 0x0e010005u, 0x0e01f000u,
++};
++inline constexpr std::uint32_t kZhHansRuns[] = {
++    0x00000000u, 0x00000901u, 0x00000b00u, 0x00000d01u, 0x00000e00u,
++    0x00002001u, 0x00002402u, 0x00002501u, 0x00002b02u, 0x00002c01u,
++    0x00003002u, 0x00003a01u, 0x00003c02u, 0x00003f01u, 0x00004102u,
++    0x00005b01u, 0x00005e02u, 0x00005f01u, 0x00006002u, 0x00007b01u,
++    0x00007c02u, 0x00007d01u, 0x00007e02u, 0x00007f00u, 0x0000a001u,
++    0x0000a202u, 0x0000a701u, 0x0000a802u, 0x0000ab01u, 0x0000ac02u,
++    0x0000ad00u, 0x0000ae02u, 0x0000b601u, 0x0000b802u, 0x0000bb01u,
++    0x0000bc02u, 0x0000bf01u, 0x0000c002u, 0x0002ea00u, 0x0002ec02u,
++    0x00030005u, 0x00034200u, 0x00034305u, 0x00034500u, 0x00034605u,
++    0x00037000u, 0x00037e01u, 0x00037f00u, 0x00038502u, 0x00038600u,
++    0x00038701u, 0x00038800u, 0x00039402u, 0x00039500u, 0x0003a302u,
++    0x0003a400u, 0x0003a902u, 0x0003aa00u, 0x0003bc02u, 0x0003bd00u,
++    0x0003c002u, 0x0003c100u, 0x00048505u, 0x00048700u, 0x00095105u,
++    0x00095500u, 0x000e3f02u, 0x000e4000u, 0x000fd502u, 0x000fd900u,
++    0x0010fb01u, 0x0010fc00u, 0x001ab005u, 0x001ade00u, 0x001ae005u,
++    0x001aec00u, 0x001d0002u, 0x001d2600u, 0x001d2c02u, 0x001d5d00u,
++    0x001d6202u, 0x001d6600u, 0x001d6b02u, 0x001d7800u, 0x001d7902u,
++    0x001dbf00u, 0x001dc205u, 0x001dfa00u, 0x001dfb05u, 0x001e0002u,
++    0x001f0000u, 0x00200001u, 0x00200b00u, 0x00200d05u, 0x00200e00u,
++    0x00201001u, 0x00202a00u, 0x00202f01u, 0x00204402u, 0x00204501u,
++    0x00204f00u, 0x00205001u, 0x00205202u, 0x00205301u, 0x00205a00u,
++    0x00205b01u, 0x00205d00u, 0x00205e01u, 0x00206000u, 0x00207002u,
++    0x00207200u, 0x00207402u, 0x00207d01u, 0x00207f02u, 0x00208d01u,
++    0x00208f00u, 0x00209002u, 0x00209d00u, 0x0020a002u, 0x0020c200u,
++    0x0020d005u, 0x0020f100u, 0x00210002u, 0x00218c00u, 0x00219002u,
++    0x00230801u, 0x00230c02u, 0x00232901u, 0x00232b02u, 0x00242a00u,
++    0x00244002u, 0x00244b00u, 0x00246002u, 0x00276801u, 0x00277602u,
++    0x0027c501u, 0x0027c702u, 0x0027e601u, 0x0027f002u, 0x00280000u,
++    0x00290002u, 0x00298301u, 0x00299902u, 0x0029d801u, 0x0029dc02u,
++    0x0029fc01u, 0x0029fe02u, 0x002b7400u, 0x002b7602u, 0x002c0000u,
++    0x002c6002u, 0x002c8000u, 0x002e0001u, 0x002e2f02u, 0x002e3000u,
++    0x002e3201u, 0x002e3c00u, 0x002e3d01u, 0x002e4100u, 0x002e4201u,
++    0x002e4300u, 0x002e4401u, 0x002e5002u, 0x002e5201u, 0x002e5e00u,
++    0x002e8002u, 0x002e9a00u, 0x002e9b02u, 0x002ef400u, 0x002f0002u,
++    0x002fd600u, 0x00300001u, 0x00300402u, 0x00300801u, 0x00301202u,
++    0x00301401u, 0x00302002u, 0x00302a05u, 0x00302e00u, 0x00303001u,
++    0x00303100u, 0x00303602u, 0x00303d01u, 0x00303e02u, 0x00304000u,
++    0x0030a001u, 0x0030a100u, 0x0030fb01u, 0x0030fc00u, 0x00319002u,
++    0x0031a000u, 0x00322002u, 0x00326000u, 0x00327f02u, 0x0032d000u,
++    0x0032ff02u, 0x00330000u, 0x00335802u, 0x00a00000u, 0x00a70002u,
++    0x00a7dd00u, 0x00a7f102u, 0x00a80000u, 0x00a92e01u, 0x00a92f00u,
++    0x00ab3002u, 0x00ab6500u, 0x00ab6602u, 0x00ab6c00u, 0x00f90002u,
++    0x00fa6e00u, 0x00fa7002u, 0x00fada00u, 0x00fb0002u, 0x00fb0700u,
++    0x00fe0005u, 0x00fe1001u, 0x00fe1a00u, 0x00fe2005u, 0x00fe2e00u,
++    0x00fe3001u, 0x00fe5300u, 0x00fe5401u, 0x00fe6202u, 0x00fe6301u,
++    0x00fe6402u, 0x00fe6700u, 0x00fe6801u, 0x00fe6902u, 0x00fe6a01u,
++    0x00fe6c00u, 0x00ff0101u, 0x00ff0402u, 0x00ff0501u, 0x00ff0b02u,
++    0x00ff0c01u, 0x00ff1002u, 0x00ff1a01u, 0x00ff1c02u, 0x00ff1f01u,
++    0x00ff2102u, 0x00ff3b01u, 0x00ff3e02u, 0x00ff3f01u, 0x00ff4002u,
++    0x00ff5b01u, 0x00ff5c02u, 0x00ff5d01u, 0x00ff5e02u, 0x00ff5f01u,
++    0x00ff6600u, 0x00ffe002u, 0x00ffe700u, 0x00ffe802u, 0x00ffef00u,
++    0x00fffc02u, 0x00fffd00u, 0x01019002u, 0x01019d00u, 0x0101d002u,
++    0x0101fd05u, 0x0101fe00u, 0x01078002u, 0x01078600u, 0x01078702u,
++    0x0107b100u, 0x0107b202u, 0x0107bb00u, 0x016fe201u, 0x016fe302u,
++    0x016fe400u, 0x016ff005u, 0x016ff202u, 0x016ff700u, 0x01cc0002u,
++    0x01ccfd00u, 0x01cd0002u, 0x01ceb400u, 0x01ceba02u, 0x01ced100u,
++    0x01cee002u, 0x01cef100u, 0x01cf0005u, 0x01cf2e00u, 0x01cf3005u,
++    0x01cf4700u, 0x01cf5002u, 0x01cfc400u, 0x01d00002u, 0x01d0f600u,
++    0x01d10002u, 0x01d12700u, 0x01d12902u, 0x01d16505u, 0x01d16a02u,
++    0x01d16d05u, 0x01d17300u, 0x01d17b05u, 0x01d18302u, 0x01d18505u,
++    0x01d18c02u, 0x01d1aa05u, 0x01d1ae02u, 0x01d1eb00u, 0x01d2c002u,
++    0x01d2d400u, 0x01d2e002u, 0x01d2f400u, 0x01d30002u, 0x01d35700u,
++    0x01d36002u, 0x01d37900u, 0x01d40002u, 0x01d45500u, 0x01d45602u,
++    0x01d49d00u, 0x01d49e02u, 0x01d4a000u, 0x01d4a202u, 0x01d4a300u,
++    0x01d4a502u, 0x01d4a700u, 0x01d4a902u, 0x01d4ad00u, 0x01d4ae02u,
++    0x01d4ba00u, 0x01d4bb02u, 0x01d4bc00u, 0x01d4bd02u, 0x01d4c400u,
++    0x01d4c502u, 0x01d50600u, 0x01d50702u, 0x01d50b00u, 0x01d50d02u,
++    0x01d51500u, 0x01d51602u, 0x01d51d00u, 0x01d51e02u, 0x01d53a00u,
++    0x01d53b02u, 0x01d53f00u, 0x01d54002u, 0x01d54500u, 0x01d54602u,
++    0x01d54700u, 0x01d54a02u, 0x01d55100u, 0x01d55202u, 0x01d6a600u,
++    0x01d6a802u, 0x01d7cc00u, 0x01d7ce02u, 0x01d80000u, 0x01df0002u,
++    0x01df1f00u, 0x01df2502u, 0x01df2b00u, 0x01ec7102u, 0x01ecb500u,
++    0x01ed0102u, 0x01ed3e00u, 0x01f00002u, 0x01f02c00u, 0x01f03002u,
++    0x01f09400u, 0x01f0a002u, 0x01f0af00u, 0x01f0b102u, 0x01f0c000u,
++    0x01f0c102u, 0x01f0d000u, 0x01f0d102u, 0x01f0f600u, 0x01f10002u,
++    0x01f1ae00u, 0x01f1e602u, 0x01f20000u, 0x01f20102u, 0x01f20300u,
++    0x01f21002u, 0x01f23c00u, 0x01f24002u, 0x01f24900u, 0x01f25002u,
++    0x01f25200u, 0x01f26002u, 0x01f26600u, 0x01f30002u, 0x01f6d900u,
++    0x01f6dc02u, 0x01f6ed00u, 0x01f6f002u, 0x01f6fd00u, 0x01f70002u,
++    0x01f7da00u, 0x01f7e002u, 0x01f7ec00u, 0x01f7f002u, 0x01f7f100u,
++    0x01f80002u, 0x01f80c00u, 0x01f81002u, 0x01f84800u, 0x01f85002u,
++    0x01f85a00u, 0x01f86002u, 0x01f88800u, 0x01f89002u, 0x01f8ae00u,
++    0x01f8b002u, 0x01f8bc00u, 0x01f8c002u, 0x01f8c200u, 0x01f8d002u,
++    0x01f8d900u, 0x01f90002u, 0x01fa5800u, 0x01fa6002u, 0x01fa6e00u,
++    0x01fa7002u, 0x01fa7d00u, 0x01fa8002u, 0x01fa8b00u, 0x01fa8e02u,
++    0x01fac700u, 0x01fac802u, 0x01fac900u, 0x01facd02u, 0x01fadd00u,
++    0x01fadf02u, 0x01faeb00u, 0x01faef02u, 0x01faf900u, 0x01fb0002u,
++    0x01fb9300u, 0x01fb9402u, 0x01fbfb00u, 0x02000002u, 0x02a6e000u,
++    0x02a70002u, 0x02b81e00u, 0x02b82002u, 0x02ceae00u, 0x02ceb002u,
++    0x02ebe100u, 0x02ebf002u, 0x02ee5e00u, 0x02f80002u, 0x02fa1e00u,
++    0x03000002u, 0x03134b00u, 0x03135002u, 0x03347a00u, 0x0e010005u,
++    0x0e01f000u,
++};
++inline constexpr std::uint32_t kZhHantRuns[] = {
++    0x00000000u, 0x00000901u, 0x00000b00u, 0x00000d01u, 0x00000e00u,
++    0x00002001u, 0x00002402u, 0x00002501u, 0x00002b02u, 0x00002c01u,
++    0x00003002u, 0x00003a01u, 0x00003c02u, 0x00003f01u, 0x00004102u,
++    0x00005b01u, 0x00005e02u, 0x00005f01u, 0x00006002u, 0x00007b01u,
++    0x00007c02u, 0x00007d01u, 0x00007e02u, 0x00007f00u, 0x0000a001u,
++    0x0000a202u, 0x0000a701u, 0x0000a802u, 0x0000ab01u, 0x0000ac02u,
++    0x0000ad00u, 0x0000ae02u, 0x0000b601u, 0x0000b802u, 0x0000bb01u,
++    0x0000bc02u, 0x0000bf01u, 0x0000c002u, 0x00030005u, 0x00034200u,
++    0x00034305u, 0x00034500u, 0x00034605u, 0x00037000u, 0x00037e01u,
++    0x00037f00u, 0x00038502u, 0x00038600u, 0x00038701u, 0x00038800u,
++    0x00039402u, 0x00039500u, 0x0003a302u, 0x0003a400u, 0x0003a902u,
++    0x0003aa00u, 0x0003bc02u, 0x0003bd00u, 0x0003c002u, 0x0003c100u,
++    0x00048505u, 0x00048700u, 0x00095105u, 0x00095500u, 0x000e3f02u,
++    0x000e4000u, 0x000fd502u, 0x000fd900u, 0x0010fb01u, 0x0010fc00u,
++    0x001ab005u, 0x001ade00u, 0x001ae005u, 0x001aec00u, 0x001d0002u,
++    0x001d2600u, 0x001d2c02u, 0x001d5d00u, 0x001d6202u, 0x001d6600u,
++    0x001d6b02u, 0x001d7800u, 0x001d7902u, 0x001dbf00u, 0x001dc205u,
++    0x001dfa00u, 0x001dfb05u, 0x001e0002u, 0x001f0000u, 0x00200001u,
++    0x00200b00u, 0x00200d05u, 0x00200e00u, 0x00201001u, 0x00202a00u,
++    0x00202f01u, 0x00204402u, 0x00204501u, 0x00204f00u, 0x00205001u,
++    0x00205202u, 0x00205301u, 0x00205a00u, 0x00205b01u, 0x00205d00u,
++    0x00205e01u, 0x00206000u, 0x00207002u, 0x00207200u, 0x00207402u,
++    0x00207d01u, 0x00207f02u, 0x00208d01u, 0x00208f00u, 0x00209002u,
++    0x00209d00u, 0x0020a002u, 0x0020c200u, 0x0020d005u, 0x0020f100u,
++    0x00210002u, 0x00218c00u, 0x00219002u, 0x00230801u, 0x00230c02u,
++    0x00232901u, 0x00232b02u, 0x00242a00u, 0x00244002u, 0x00244b00u,
++    0x00246002u, 0x00276801u, 0x00277602u, 0x0027c501u, 0x0027c702u,
++    0x0027e601u, 0x0027f002u, 0x00280000u, 0x00290002u, 0x00298301u,
++    0x00299902u, 0x0029d801u, 0x0029dc02u, 0x0029fc01u, 0x0029fe02u,
++    0x002b7400u, 0x002b7602u, 0x002c0000u, 0x002c6002u, 0x002c8000u,
++    0x002e0001u, 0x002e2f02u, 0x002e3000u, 0x002e3201u, 0x002e3c00u,
++    0x002e3d01u, 0x002e4100u, 0x002e4201u, 0x002e4300u, 0x002e4401u,
++    0x002e5002u, 0x002e5201u, 0x002e5e00u, 0x002e8002u, 0x002e9a00u,
++    0x002e9b02u, 0x002ef400u, 0x002f0002u, 0x002fd600u, 0x00300001u,
++    0x00300402u, 0x00300801u, 0x00301202u, 0x00301401u, 0x00302002u,
++    0x00302a05u, 0x00302e00u, 0x00303001u, 0x00303100u, 0x00303602u,
++    0x00303d01u, 0x00303e02u, 0x00304000u, 0x0030a001u, 0x0030a100u,
++    0x0030fb01u, 0x0030fc00u, 0x00310502u, 0x00313000u, 0x00319002u,
++    0x0031c000u, 0x00322002u, 0x00326000u, 0x00327f02u, 0x0032d000u,
++    0x0032ff02u, 0x00330000u, 0x00335802u, 0x00a00000u, 0x00a70002u,
++    0x00a7dd00u, 0x00a7f102u, 0x00a80000u, 0x00a92e01u, 0x00a92f00u,
++    0x00ab3002u, 0x00ab6500u, 0x00ab6602u, 0x00ab6c00u, 0x00f90002u,
++    0x00fa6e00u, 0x00fa7002u, 0x00fada00u, 0x00fb0002u, 0x00fb0700u,
++    0x00fe0005u, 0x00fe1001u, 0x00fe1a00u, 0x00fe2005u, 0x00fe2e00u,
++    0x00fe3001u, 0x00fe5300u, 0x00fe5401u, 0x00fe6202u, 0x00fe6301u,
++    0x00fe6402u, 0x00fe6700u, 0x00fe6801u, 0x00fe6902u, 0x00fe6a01u,
++    0x00fe6c00u, 0x00ff0101u, 0x00ff0402u, 0x00ff0501u, 0x00ff0b02u,
++    0x00ff0c01u, 0x00ff1002u, 0x00ff1a01u, 0x00ff1c02u, 0x00ff1f01u,
++    0x00ff2102u, 0x00ff3b01u, 0x00ff3e02u, 0x00ff3f01u, 0x00ff4002u,
++    0x00ff5b01u, 0x00ff5c02u, 0x00ff5d01u, 0x00ff5e02u, 0x00ff5f01u,
++    0x00ff6600u, 0x00ffe002u, 0x00ffe700u, 0x00ffe802u, 0x00ffef00u,
++    0x00fffc02u, 0x00fffd00u, 0x01019002u, 0x01019d00u, 0x0101d002u,
++    0x0101fd05u, 0x0101fe00u, 0x01078002u, 0x01078600u, 0x01078702u,
++    0x0107b100u, 0x0107b202u, 0x0107bb00u, 0x016fe201u, 0x016fe302u,
++    0x016fe400u, 0x016ff005u, 0x016ff202u, 0x016ff700u, 0x01cc0002u,
++    0x01ccfd00u, 0x01cd0002u, 0x01ceb400u, 0x01ceba02u, 0x01ced100u,
++    0x01cee002u, 0x01cef100u, 0x01cf0005u, 0x01cf2e00u, 0x01cf3005u,
++    0x01cf4700u, 0x01cf5002u, 0x01cfc400u, 0x01d00002u, 0x01d0f600u,
++    0x01d10002u, 0x01d12700u, 0x01d12902u, 0x01d16505u, 0x01d16a02u,
++    0x01d16d05u, 0x01d17300u, 0x01d17b05u, 0x01d18302u, 0x01d18505u,
++    0x01d18c02u, 0x01d1aa05u, 0x01d1ae02u, 0x01d1eb00u, 0x01d2c002u,
++    0x01d2d400u, 0x01d2e002u, 0x01d2f400u, 0x01d30002u, 0x01d35700u,
++    0x01d36002u, 0x01d37900u, 0x01d40002u, 0x01d45500u, 0x01d45602u,
++    0x01d49d00u, 0x01d49e02u, 0x01d4a000u, 0x01d4a202u, 0x01d4a300u,
++    0x01d4a502u, 0x01d4a700u, 0x01d4a902u, 0x01d4ad00u, 0x01d4ae02u,
++    0x01d4ba00u, 0x01d4bb02u, 0x01d4bc00u, 0x01d4bd02u, 0x01d4c400u,
++    0x01d4c502u, 0x01d50600u, 0x01d50702u, 0x01d50b00u, 0x01d50d02u,
++    0x01d51500u, 0x01d51602u, 0x01d51d00u, 0x01d51e02u, 0x01d53a00u,
++    0x01d53b02u, 0x01d53f00u, 0x01d54002u, 0x01d54500u, 0x01d54602u,
++    0x01d54700u, 0x01d54a02u, 0x01d55100u, 0x01d55202u, 0x01d6a600u,
++    0x01d6a802u, 0x01d7cc00u, 0x01d7ce02u, 0x01d80000u, 0x01df0002u,
++    0x01df1f00u, 0x01df2502u, 0x01df2b00u, 0x01ec7102u, 0x01ecb500u,
++    0x01ed0102u, 0x01ed3e00u, 0x01f00002u, 0x01f02c00u, 0x01f03002u,
++    0x01f09400u, 0x01f0a002u, 0x01f0af00u, 0x01f0b102u, 0x01f0c000u,
++    0x01f0c102u, 0x01f0d000u, 0x01f0d102u, 0x01f0f600u, 0x01f10002u,
++    0x01f1ae00u, 0x01f1e602u, 0x01f20000u, 0x01f20102u, 0x01f20300u,
++    0x01f21002u, 0x01f23c00u, 0x01f24002u, 0x01f24900u, 0x01f25002u,
++    0x01f25200u, 0x01f26002u, 0x01f26600u, 0x01f30002u, 0x01f6d900u,
++    0x01f6dc02u, 0x01f6ed00u, 0x01f6f002u, 0x01f6fd00u, 0x01f70002u,
++    0x01f7da00u, 0x01f7e002u, 0x01f7ec00u, 0x01f7f002u, 0x01f7f100u,
++    0x01f80002u, 0x01f80c00u, 0x01f81002u, 0x01f84800u, 0x01f85002u,
++    0x01f85a00u, 0x01f86002u, 0x01f88800u, 0x01f89002u, 0x01f8ae00u,
++    0x01f8b002u, 0x01f8bc00u, 0x01f8c002u, 0x01f8c200u, 0x01f8d002u,
++    0x01f8d900u, 0x01f90002u, 0x01fa5800u, 0x01fa6002u, 0x01fa6e00u,
++    0x01fa7002u, 0x01fa7d00u, 0x01fa8002u, 0x01fa8b00u, 0x01fa8e02u,
++    0x01fac700u, 0x01fac802u, 0x01fac900u, 0x01facd02u, 0x01fadd00u,
++    0x01fadf02u, 0x01faeb00u, 0x01faef02u, 0x01faf900u, 0x01fb0002u,
++    0x01fb9300u, 0x01fb9402u, 0x01fbfb00u, 0x02000002u, 0x02a6e000u,
++    0x02a70002u, 0x02b81e00u, 0x02b82002u, 0x02ceae00u, 0x02ceb002u,
++    0x02ebe100u, 0x02ebf002u, 0x02ee5e00u, 0x02f80002u, 0x02fa1e00u,
++    0x03000002u, 0x03134b00u, 0x03135002u, 0x03347a00u, 0x0e010005u,
++    0x0e01f000u,
++};
++inline constexpr std::uint32_t kKoStrictRuns[] = {
++    0x00000000u, 0x00000901u, 0x00000b00u, 0x00000d01u, 0x00000e00u,
++    0x00002001u, 0x00002402u, 0x00002501u, 0x00002b02u, 0x00002c01u,
++    0x00003002u, 0x00003a01u, 0x00003c02u, 0x00003f01u, 0x00004102u,
++    0x00005b01u, 0x00005e02u, 0x00005f01u, 0x00006002u, 0x00007b01u,
++    0x00007c02u, 0x00007d01u, 0x00007e02u, 0x00007f00u, 0x0000a001u,
++    0x0000a202u, 0x0000a701u, 0x0000a802u, 0x0000aa00u, 0x0000ab01u,
++    0x0000ac02u, 0x0000ad00u, 0x0000ae02u, 0x0000b601u, 0x0000b802u,
++    0x0000ba00u, 0x0000bb01u, 0x0000bc02u, 0x0000bf01u, 0x0000c000u,
++    0x0000d702u, 0x0000d800u, 0x0000f702u, 0x0000f800u, 0x0002b902u,
++    0x0002e000u, 0x0002e502u, 0x0002ea00u, 0x0002ec02u, 0x00030000u,
++    0x00037e01u, 0x00037f00u, 0x00038502u, 0x00038600u, 0x00038701u,
++    0x00038800u, 0x00039402u, 0x00039500u, 0x0003a302u, 0x0003a400u,
++    0x0003a902u, 0x0003aa00u, 0x0003bc02u, 0x0003bd00u, 0x0003c002u,
++    0x0003c100u, 0x000e3f02u, 0x000e4000u, 0x000fd502u, 0x000fd900u,
++    0x0010fb01u, 0x0010fc00u, 0x00110002u, 0x00120000u, 0x00200001u,
++    0x00200b00u, 0x00200d05u, 0x00200e00u, 0x00201001u, 0x00202a00u,
++    0x00202f01u, 0x00204402u, 0x00204501u, 0x00204f00u, 0x00205001u,
++    0x00205202u, 0x00205301u, 0x00205a00u, 0x00205b01u, 0x00205d00u,
++    0x00205e01u, 0x00206000u, 0x00207002u, 0x00207100u, 0x00207402u,
++    0x00207d01u, 0x00207f00u, 0x00208002u, 0x00208d01u, 0x00208f00u,
++    0x0020a002u, 0x0020c200u, 0x0020e305u, 0x0020e400u, 0x00210002u,
++    0x00212a00u, 0x00212c02u, 0x00213200u, 0x00213302u, 0x00214e00u,
++    0x00214f02u, 0x00216000u, 0x00218902u, 0x00218c00u, 0x00219002u,
++    0x00230801u, 0x00230c02u, 0x00232901u, 0x00232b02u, 0x00242a00u,
++    0x00244002u, 0x00244b00u, 0x00246002u, 0x00276801u, 0x00277602u,
++    0x0027c501u, 0x0027c702u, 0x0027e601u, 0x0027f002u, 0x00280000u,
++    0x00290002u, 0x00298301u, 0x00299902u, 0x0029d801u, 0x0029dc02u,
++    0x0029fc01u, 0x0029fe02u, 0x002b7400u, 0x002b7602u, 0x002c0000u,
++    0x002e0001u, 0x002e2f02u, 0x002e3000u, 0x002e3201u, 0x002e3c00u,
++    0x002e3d01u, 0x002e4100u, 0x002e4201u, 0x002e4300u, 0x002e4401u,
++    0x002e5002u, 0x002e5201u, 0x002e5e00u, 0x00300001u, 0x00300100u,
++    0x00300301u, 0x00300402u, 0x00300500u, 0x00300801u, 0x00301202u,
++    0x00301401u, 0x00302002u, 0x00302100u, 0x00303001u, 0x00303100u,
++    0x00303602u, 0x00303800u, 0x00303d01u, 0x00303e00u, 0x0030a001u,
++    0x0030a100u, 0x00313102u, 0x00318f00u, 0x00320002u, 0x00321f00u,
++    0x00324802u, 0x00328000u, 0x0032b102u, 0x0032c000u, 0x0032cc02u,
++    0x0032d000u, 0x00337102u, 0x00337b00u, 0x00338002u, 0x0033e000u,
++    0x0033ff02u, 0x00340000u, 0x004dc002u, 0x004e0000u, 0x00a70002u,
++    0x00a72200u, 0x00a78802u, 0x00a78b00u, 0x00a92e01u, 0x00a92f00u,
++    0x00a96002u, 0x00a97d00u, 0x00ab5b02u, 0x00ab5c00u, 0x00ab6a02u,
++    0x00ab6c00u, 0x00ac0002u, 0x00d7a400u, 0x00d7b002u, 0x00d7c700u,
++    0x00d7cb02u, 0x00d7fc00u, 0x00fe0e05u, 0x00fe1001u, 0x00fe1a00u,
++    0x00fe3001u, 0x00fe5300u, 0x00fe5401u, 0x00fe6202u, 0x00fe6301u,
++    0x00fe6402u, 0x00fe6700u, 0x00fe6801u, 0x00fe6902u, 0x00fe6a01u,
++    0x00fe6c00u, 0x00ff0101u, 0x00ff0402u, 0x00ff0501u, 0x00ff0b02u,
++    0x00ff0c01u, 0x00ff1002u, 0x00ff1a01u, 0x00ff1c02u, 0x00ff1f01u,
++    0x00ff2100u, 0x00ff3b01u, 0x00ff3e02u, 0x00ff3f01u, 0x00ff4002u,
++    0x00ff4100u, 0x00ff5b01u, 0x00ff5c02u, 0x00ff5d01u, 0x00ff5e02u,
++    0x00ff5f01u, 0x00ff6100u, 0x00ff6201u, 0x00ff6400u, 0x00ffa002u,
++    0x00ffbf00u, 0x00ffc202u, 0x00ffc800u, 0x00ffca02u, 0x00ffd000u,
++    0x00ffd202u, 0x00ffd800u, 0x00ffda02u, 0x00ffdd00u, 0x00ffe002u,
++    0x00ffe700u, 0x00ffe802u, 0x00ffef00u, 0x00fffc02u, 0x00fffd00u,
++    0x01019002u, 0x01019d00u, 0x0101d002u, 0x0101fd00u, 0x01cc0002u,
++    0x01ccfd00u, 0x01cd0002u, 0x01ceb400u, 0x01ceba02u, 0x01ced100u,
++    0x01cee002u, 0x01cef100u, 0x01cf5002u, 0x01cfc400u, 0x01d00002u,
++    0x01d0f600u, 0x01d10002u, 0x01d12700u, 0x01d12902u, 0x01d16500u,
++    0x01d16a02u, 0x01d16d00u, 0x01d18302u, 0x01d18500u, 0x01d18c02u,
++    0x01d1aa00u, 0x01d1ae02u, 0x01d1eb00u, 0x01d2c002u, 0x01d2d400u,
++    0x01d2e002u, 0x01d2f400u, 0x01d30002u, 0x01d35700u, 0x01d37202u,
++    0x01d37900u, 0x01d40002u, 0x01d45500u, 0x01d45602u, 0x01d49d00u,
++    0x01d49e02u, 0x01d4a000u, 0x01d4a202u, 0x01d4a300u, 0x01d4a502u,
++    0x01d4a700u, 0x01d4a902u, 0x01d4ad00u, 0x01d4ae02u, 0x01d4ba00u,
++    0x01d4bb02u, 0x01d4bc00u, 0x01d4bd02u, 0x01d4c400u, 0x01d4c502u,
++    0x01d50600u, 0x01d50702u, 0x01d50b00u, 0x01d50d02u, 0x01d51500u,
++    0x01d51602u, 0x01d51d00u, 0x01d51e02u, 0x01d53a00u, 0x01d53b02u,
++    0x01d53f00u, 0x01d54002u, 0x01d54500u, 0x01d54602u, 0x01d54700u,
++    0x01d54a02u, 0x01d55100u, 0x01d55202u, 0x01d6a600u, 0x01d6a802u,
++    0x01d7cc00u, 0x01d7ce02u, 0x01d80000u, 0x01ec7102u, 0x01ecb500u,
++    0x01ed0102u, 0x01ed3e00u, 0x01f00002u, 0x01f02c00u, 0x01f03002u,
++    0x01f09400u, 0x01f0a002u, 0x01f0af00u, 0x01f0b102u, 0x01f0c000u,
++    0x01f0c102u, 0x01f0d000u, 0x01f0d102u, 0x01f0f600u, 0x01f10002u,
++    0x01f1ae00u, 0x01f1e602u, 0x01f20000u, 0x01f20102u, 0x01f20300u,
++    0x01f21002u, 0x01f23c00u, 0x01f24002u, 0x01f24900u, 0x01f26002u,
++    0x01f26600u, 0x01f30002u, 0x01f6d900u, 0x01f6dc02u, 0x01f6ed00u,
++    0x01f6f002u, 0x01f6fd00u, 0x01f70002u, 0x01f7da00u, 0x01f7e002u,
++    0x01f7ec00u, 0x01f7f002u, 0x01f7f100u, 0x01f80002u, 0x01f80c00u,
++    0x01f81002u, 0x01f84800u, 0x01f85002u, 0x01f85a00u, 0x01f86002u,
++    0x01f88800u, 0x01f89002u, 0x01f8ae00u, 0x01f8b002u, 0x01f8bc00u,
++    0x01f8c002u, 0x01f8c200u, 0x01f8d002u, 0x01f8d900u, 0x01f90002u,
++    0x01fa5800u, 0x01fa6002u, 0x01fa6e00u, 0x01fa7002u, 0x01fa7d00u,
++    0x01fa8002u, 0x01fa8b00u, 0x01fa8e02u, 0x01fac700u, 0x01fac802u,
++    0x01fac900u, 0x01facd02u, 0x01fadd00u, 0x01fadf02u, 0x01faeb00u,
++    0x01faef02u, 0x01faf900u, 0x01fb0002u, 0x01fb9300u, 0x01fb9402u,
++    0x01fbfb00u,
++};
++
++inline constexpr std::string_view kLanguageTablesDigest = "9e1117faa5c6b9d1d5866880701768789d7f3822ab2b10ddcd4f1c79c9785a25";
++
++inline constexpr LanguageProfileTable kLanguageProfiles[] = {
++    {"ko", 2, kKoRuns, std::size(kKoRuns)},
++    {"en", 2, kEnRuns, std::size(kEnRuns)},
++    {"de", 2, kDeRuns, std::size(kDeRuns)},
++    {"fr", 2, kFrRuns, std::size(kFrRuns)},
++    {"es", 2, kEsRuns, std::size(kEsRuns)},
++    {"pl", 2, kPlRuns, std::size(kPlRuns)},
++    {"vi", 2, kViRuns, std::size(kViRuns)},
++    {"sr-Latn", 2, kSrLatnRuns, std::size(kSrLatnRuns)},
++    {"ru", 3, kRuRuns, std::size(kRuRuns)},
++    {"uk", 3, kUkRuns, std::size(kUkRuns)},
++    {"sr-Cyrl", 3, kSrCyrlRuns, std::size(kSrCyrlRuns)},
++    {"ru-strict-script", 3, kRuStrictScriptRuns, std::size(kRuStrictScriptRuns)},
++    {"ja", 3, kJaRuns, std::size(kJaRuns)},
++    {"zh-Hans", 2, kZhHansRuns, std::size(kZhHansRuns)},
++    {"zh-Hant", 2, kZhHantRuns, std::size(kZhHantRuns)},
++    {"ko-strict", 2, kKoStrictRuns, std::size(kKoStrictRuns)},
++};
+diff --git a/src/runtime/sampling/sampling.cpp b/src/runtime/sampling/sampling.cpp
+index 8f3b1974..ccbe7abd 100644
+--- a/src/runtime/sampling/sampling.cpp
++++ b/src/runtime/sampling/sampling.cpp
+@@ -13,6 +13,7 @@
+ #include <utility>
+ 
+ #include "src/platform/ffi/cpp/rust_callback.hpp"
++#include "src/runtime/sampling/lang_policy.hpp"
+ 
+ // The numeric work runs in the Rust crate in logit_sampler/ (see
+ // include/gufo/logit_sampler.h); this file keeps the request state: history,
+@@ -244,6 +245,9 @@ void SamplingConfig::Validate() const {
+   if (constraint && (!constraint->grammar || !constraint->vocabulary ||
+                      constraint->vocabulary->size() == 0))
+     throw std::invalid_argument("sampling constraint is incomplete");
++  if (constraint && language_policy)
++    throw std::invalid_argument(
++        "a language policy cannot be combined with a grammar constraint");
+   if (reasoning_budget && reasoning_budget->forced.empty())
+     throw std::invalid_argument("reasoning budget has no forced end");
+   if (!std::isfinite(temperature) || temperature < 0.0F) {
+@@ -284,8 +288,8 @@ bool SamplingConfig::uses_random_sampling() const noexcept {
+ }
+ 
+ bool SamplingConfig::can_use_unmodified_argmax() const noexcept {
+-  return !constraint && !reasoning_budget && temperature == 0.0F &&
+-         !penalties_enabled();
++  return !constraint && !language_policy && !reasoning_budget &&
++         temperature == 0.0F && !penalties_enabled();
+ }
+ 
+ bool SamplerState::CanSelectArgmax(TokenId token,
+@@ -295,6 +299,12 @@ bool SamplerState::CanSelectArgmax(TokenId token,
+   if (pending_sample_ || config_.temperature != 0.0F ||
+       (!penalties_applied && config_.penalties_enabled()))
+     return false;
++  if (config_.language_policy) {
++    // The masked argmax is the raw argmax whenever the raw argmax is allowed.
++    if (token >= config_.language_policy->vocab_size())
++      throw std::out_of_range("target argmax exceeds the language policy");
++    return config_.language_policy->Allows(language_state_, token);
++  }
+   if (!config_.constraint)
+     return true;
+   if (token >= config_.constraint->vocabulary->size())
+@@ -390,7 +400,7 @@ SamplingDistribution BuildDistribution(
+     std::span<const float> logits, const SamplingConfig& config,
+     std::span<const TokenId> prompt_tokens,
+     std::span<const TokenId> generated_tokens) {
+-  if (config.constraint || config.reasoning_budget) {
++  if (config.constraint || config.language_policy || config.reasoning_budget) {
+     SamplerState sampler(config, prompt_tokens);
+     sampler.Accept(generated_tokens);
+     return sampler.Distribution(logits);
+@@ -439,7 +449,9 @@ SamplerState::SamplerState(SamplingConfig config,
+ SamplerState SamplerState::WithoutConstraint() const {
+   auto copy = *this;
+   copy.config_.constraint.reset();
++  copy.config_.language_policy.reset();
+   copy.constraint_state_.clear();
++  copy.language_state_ = LanguagePolicy::Start();
+   copy.constraint_mask_.reset();
+   return copy;
+ }
+@@ -449,6 +461,8 @@ bool SamplerState::NeedsConstraintMask() const {
+   // which return the forced reasoning end.
+   if (ForcedToken())
+     return true;
++  if (config_.language_policy)
++    return config_.language_policy->Restricts(language_state_);
+   if (!config_.constraint)
+     return false;
+   if (!constraint_mask_) {
+@@ -462,6 +476,8 @@ bool SamplerState::NeedsConstraintMask() const {
+ bool SamplerState::AllowsToken(TokenId token) const {
+   if (const auto forced = ForcedToken())
+     return token == *forced;
++  if (config_.language_policy)
++    return config_.language_policy->Allows(language_state_, token);
+   if (!config_.constraint)
+     return true;
+   if (constraint_mask_)
+@@ -473,14 +489,31 @@ bool SamplerState::AllowsToken(TokenId token) const {
+ 
+ std::shared_ptr<const TokenBitmask> SamplerState::CachedConstraintBitmask()
+     const {
+-  if (!config_.constraint || ForcedToken())
++  if (ForcedToken())
++    return nullptr;
++  if (config_.language_policy)
++    return config_.language_policy->Bitmask(language_state_);
++  if (!config_.constraint)
+     return nullptr;
+   return config_.constraint->LookupCachedBitmask(constraint_state_);
+ }
+ 
++std::shared_ptr<const std::vector<std::uint8_t>> SamplerState::ActiveMask()
++    const {
++  if (config_.language_policy)
++    return config_.language_policy->ByteMask(language_state_);
++  return config_.constraint->Allowed(constraint_state_);
++}
++
++std::size_t SamplerState::ConstraintVocabularySize() const {
++  if (config_.language_policy)
++    return config_.language_policy->vocab_size();
++  return config_.constraint->vocabulary->size();
++}
++
+ std::vector<float> SamplerState::ConstrainedLogits(
+     std::span<const float> logits, std::span<const TokenId> ids) const {
+-  const auto mask = config_.constraint->Allowed(constraint_state_);
++  const auto mask = ActiveMask();
+   if ((!ids.empty() && ids.size() != logits.size()) ||
+       (ids.empty() && logits.size() != mask->size()))
+     throw std::invalid_argument(
+@@ -522,6 +555,7 @@ void SamplerState::CopyDrawStateFrom(const SamplerState& other) noexcept {
+ void SamplerState::ResetHistory(std::span<const TokenId> tokens) {
+   if (config_.constraint)
+     constraint_state_ = config_.constraint->grammar->Start();
++  language_state_ = LanguagePolicy::Start();
+   constraint_mask_.reset();
+   pending_sample_.reset();
+   StartReasoning();
+@@ -607,6 +641,8 @@ void SamplerState::AdvanceReasoning(TokenId token) {
+ void SamplerState::Accept(std::span<const TokenId> tokens) {
+   auto next = constraint_state_;
+   for (const auto token : tokens) {
++    if (config_.language_policy)
++      language_state_ = config_.language_policy->Advance(language_state_, token);
+     if (config_.constraint)
+       next = config_.constraint->vocabulary->Accept(
+           *config_.constraint->grammar, next, token);
+@@ -647,7 +683,7 @@ SamplingDistribution SamplerState::Distribution(
+       throw std::invalid_argument("forced token exceeds vocabulary");
+     return SamplingDistribution({{*forced, 1.0}}, 1.0);
+   }
+-  if (config_.constraint) {
++  if (config_.constraint || config_.language_policy) {
+     if (config_.temperature == 0.0F) {
+       config_.Validate();
+       return SamplingDistribution({{SampleConstrainedGreedy(logits), 1.0}},
+@@ -707,10 +743,28 @@ std::optional<SamplingDistribution> SamplerState::TryDistributionFromCandidates(
+   }
+   if (config_.temperature <= 0.0F || config_.top_k <= 0)
+     return std::nullopt;
+-  if (!config_.constraint)
++  if (!config_.constraint && !config_.language_policy)
+     return DistributionFromCandidates(logits);
+   if (unpenalized_count == 0 || logits.size() < unpenalized_count)
+     return std::nullopt;
++  if (config_.language_policy) {
++    const auto mask = ActiveMask();
++    const auto allowed = Allowed(mask.get(), nullptr);
++    const auto row_config = RowConfig(config_);
++    SamplingDistribution distribution;
++    EntrySink sink(&distribution.entries_);
++    bool proven = false;
++    const auto status = gufo_sampling_constrained_candidate_distribution(
++        &row_config,
++        reinterpret_cast<const GufoSamplingCandidate*>(logits.data()),
++        logits.size(), unpenalized_count, ConstraintVocabularySize(),
++        Penalties(penalty_counts_), penalty_counts_.size(), &allowed, &proven,
++        sink.get());
++    sink.Finish(status);
++    if (!proven)
++      return std::nullopt;
++    return distribution;
++  }
+   GrammarQuery query{.constraint = *config_.constraint,
+                      .state = constraint_state_,
+                      .lazy_limit = 0};
+@@ -736,9 +790,21 @@ SamplingDistribution SamplerState::DistributionConstrainedTopK(
+   config_.Validate();
+   if (logits.empty() || logits.size() > std::numeric_limits<TokenId>::max())
+     throw std::invalid_argument("invalid sampling vocabulary size");
+-  if (logits.size() != config_.constraint->vocabulary->size())
++  if (logits.size() != ConstraintVocabularySize())
+     throw std::invalid_argument(
+         "JSON constraint vocabulary differs from logits");
++  if (config_.language_policy) {
++    const auto mask = ActiveMask();
++    const auto allowed = Allowed(mask.get(), nullptr);
++    const auto row_config = RowConfig(config_);
++    SamplingDistribution distribution;
++    EntrySink sink(&distribution.entries_);
++    const auto status = gufo_sampling_constrained_top_k(
++        &row_config, logits.data(), logits.size(), Penalties(penalty_counts_),
++        penalty_counts_.size(), &allowed, sink.get());
++    sink.Finish(status);
++    return distribution;
++  }
+   // Without a cached mask, query the grammar per candidate token and build
+   // the whole mask after 512 queries.
+   GrammarQuery query{.constraint = *config_.constraint,
+@@ -819,10 +885,13 @@ TokenId SamplerState::Sample(std::span<const float> logits) {
+     if (config_.constraint &&
+         !config_.constraint->Allowed(constraint_state_)->at(token))
+       throw std::runtime_error("pending sample violates JSON constraint");
++    if (config_.language_policy &&
++        !config_.language_policy->Allows(language_state_, token))
++      throw std::runtime_error("pending sample violates language policy");
+     pending_sample_.reset();
+     return token;
+   }
+-  if (config_.constraint) {
++  if (config_.constraint || config_.language_policy) {
+     const auto distribution = Distribution(logits);
+     return config_.temperature == 0 ? distribution.best_token()
+                                     : distribution.Sample(&rng_state_);
+@@ -898,7 +967,7 @@ TokenId SamplerState::SampleGreedy(std::span<const float> logits) const {
+ 
+ TokenId SamplerState::SampleConstrainedGreedy(
+     std::span<const float> logits) const {
+-  const auto mask = config_.constraint->Allowed(constraint_state_);
++  const auto mask = ActiveMask();
+   if (logits.size() != mask->size())
+     throw std::invalid_argument(
+         "JSON constraint vocabulary differs from logits");
+diff --git a/src/runtime/sampling/sampling.hpp b/src/runtime/sampling/sampling.hpp
+index be85ae33..8f5b0911 100644
+--- a/src/runtime/sampling/sampling.hpp
++++ b/src/runtime/sampling/sampling.hpp
+@@ -6,6 +6,7 @@
+ #include <memory>
+ #include <optional>
+ #include <span>
++#include <string>
+ #include <utility>
+ #include <vector>
+ 
+@@ -15,6 +16,8 @@ namespace gufo::sampling {
+ 
+ using TokenId = std::uint32_t;
+ 
++class LanguagePolicy;
++
+ /// A reasoning token budget, enforced like llama.cpp's reasoning-budget
+ /// sampler (#266). Tokens are counted after the reasoning start, including
+ /// reasoning text already in the prompt. Once the budget is spent, and the
+@@ -54,6 +57,13 @@ struct SamplingConfig {
+   float frequency_penalty{0.0F};
+   float presence_penalty{0.0F};
+   std::shared_ptr<const TokenConstraint> constraint;
++  /// Opt-in output script policy (lang_policy.hpp): tokens that would write
++  /// a character outside the profile are masked like a grammar's. Never set
++  /// beside `constraint`; a request with a grammar keeps only the grammar.
++  std::shared_ptr<const LanguagePolicy> language_policy;
++  /// The request's policy before binding: empty for the server default
++  /// (GUFO_LANG_POLICY), "off", or a LanguagePolicy profile name.
++  std::string language_profile;
+   /// Set only for requests whose output starts in, or may open, reasoning.
+   std::shared_ptr<const ReasoningBudget> reasoning_budget;
+ 
+@@ -152,7 +162,7 @@ public:
+   /// Also true while ForcedToken() is set, so GPU samplers defer to the host.
+   [[nodiscard]] bool NeedsConstraintMask() const;
+   [[nodiscard]] bool HasConstraint() const noexcept {
+-    return config_.constraint != nullptr;
++    return config_.constraint != nullptr || config_.language_policy != nullptr;
+   }
+   /// Whether the next sampled token may be `token`: the forced token, or
+   /// one the grammar admits in its current state.
+@@ -222,6 +232,10 @@ public:
+   [[nodiscard]] double Uniform();
+ 
+ private:
++  /// The byte mask of the active grammar or language policy state.
++  [[nodiscard]] std::shared_ptr<const std::vector<std::uint8_t>> ActiveMask()
++      const;
++  [[nodiscard]] std::size_t ConstraintVocabularySize() const;
+   [[nodiscard]] std::vector<float> ConstrainedLogits(
+       std::span<const float> logits, std::span<const TokenId> ids = {}) const;
+   void TrimHistory();
+@@ -239,6 +253,7 @@ private:
+ 
+   SamplingConfig config_;
+   JsonConstraint::State constraint_state_;
++  std::uint16_t language_state_{0};
+   mutable std::shared_ptr<const std::vector<std::uint8_t>> constraint_mask_;
+   mutable bool constraint_restricts_{false};
+   std::vector<TokenId> history_;
+diff --git a/src/serving/text/sampling_request.hpp b/src/serving/text/sampling_request.hpp
+index 059357cd..d9447293 100644
+--- a/src/serving/text/sampling_request.hpp
++++ b/src/serving/text/sampling_request.hpp
+@@ -13,6 +13,7 @@
+ #include <utility>
+ 
+ #include "src/formats/json/cpp/json.hpp"
++#include "src/runtime/sampling/lang_policy.hpp"
+ #include "src/runtime/sampling/sampling.hpp"
+ 
+ namespace gufo::server {
+@@ -256,6 +257,21 @@ inline std::optional<SamplingRequestError> ParseSamplingConfig(
+                                              &output->temperature, true)) {
+     return error;
+   }
++  // Output script policy (lang_policy.hpp): "off" or a profile name; absent
++  // or null keeps the server default (GUFO_LANG_POLICY).
++  if (const json::Value* policy = body.find("lang_policy");
++      policy != nullptr && !policy->is_null()) {
++    if (!policy->is_string() ||
++        (policy->str() != "off" &&
++         !sampling::LanguagePolicy::KnownProfile(policy->str()))) {
++      return SamplingRequestError{
++          .message = "'lang_policy' must be \"off\" or one of: " +
++                     sampling::LanguagePolicy::ProfileList(),
++          .code = "invalid_lang_policy",
++      };
++    }
++    output->language_profile = policy->str();
++  }
+   if (auto error = detail::ReadSamplingInteger(
+           body, "top_k", std::int32_t{0},
+           std::numeric_limits<std::int32_t>::max(), &output->top_k)) {
+diff --git a/src/serving/text/text_generation_scheduler.cpp b/src/serving/text/text_generation_scheduler.cpp
+index 25f6ce7b..a3e44e07 100644
+--- a/src/serving/text/text_generation_scheduler.cpp
++++ b/src/serving/text/text_generation_scheduler.cpp
+@@ -28,6 +28,7 @@
+ #include "src/runtime/logging/trace.hpp"
+ #include "src/runtime/mem/ledger.hpp"
+ #include "src/runtime/model/prompt_too_long.hpp"
++#include "src/runtime/sampling/lang_policy.hpp"
+ #include "src/runtime/sched/policy.hpp"
+ #include "src/serving/text/generation_metrics.hpp"
+ #include "src/serving/text/stop_sequences.hpp"
+@@ -502,6 +503,10 @@ GenerationTrace StartGenerationTrace(
+       TraceFloat(request.sampling.frequency_penalty);
+   sampling["presence_penalty"] = TraceFloat(request.sampling.presence_penalty);
+   sampling["constrained"] = request.sampling.constraint != nullptr;
++  sampling["language_policy"] =
++      request.sampling.language_policy
++          ? json::Value(request.sampling.language_policy->profile())
++          : json::Value("off");
+   trace.record["sampling"] = std::move(sampling);
+   // What the output parser reads the generated text with.
+   trace.record["tool_dialect"] = runner.ToolDialectId();
+@@ -587,9 +592,52 @@ std::size_t ResidentKiB() {
+   return 0;
+ }
+ 
++// The server's output script policy (GUFO_LANG_POLICY) is compiled at load,
++// so an unknown profile stops the server before it accepts requests.
++void PrepareLanguagePolicy(const TextModelRunner& runner) {
++  const auto& profile = sampling::LanguagePolicy::DefaultProfile();
++  if (profile.empty() || profile == "off")
++    return;
++  const auto started = std::chrono::steady_clock::now();
++  const auto policy = runner.BindLanguagePolicy(profile);
++  const std::chrono::duration<double, std::milli> elapsed =
++      std::chrono::steady_clock::now() - started;
++  std::ostringstream line;
++  line << "event=language_policy_prepared profile=" << policy->profile()
++       << " states=" << policy->state_count()
++       << " root_allowed_tokens=" << policy->AllowedCount(0) << '/'
++       << policy->vocab_size()
++       << " resident_kib=" << policy->ResidentBytes() / 1024
++       << " prepare_ms=" << std::fixed << std::setprecision(1)
++       << elapsed.count();
++  Logger::Info("loader", line.str());
++}
++
++// The request's output script policy: its own `lang_policy`, else the
++// server's GUFO_LANG_POLICY. A request with a grammar (tools, response
++// formats) keeps only the grammar.
++sampling::SamplingConfig WithLanguagePolicy(
++    const TextModelRunner& runner, const sampling::SamplingConfig& config) {
++  auto bound = config;
++  if (bound.constraint) {
++    bound.language_policy.reset();
++    return bound;
++  }
++  if (bound.language_policy)
++    return bound;
++  const auto& profile = bound.language_profile.empty()
++                            ? sampling::LanguagePolicy::DefaultProfile()
++                            : bound.language_profile;
++  if (profile.empty() || profile == "off")
++    return bound;
++  bound.language_policy = runner.BindLanguagePolicy(profile);
++  return bound;
++}
++
+ // The first constrained request would otherwise build the vocabulary inside
+ // its queue time (about 30 ms for Flash-Next's 248,320 tokens).
+ void PrepareStructuredOutput(const TextModelRunner& runner) {
++  PrepareLanguagePolicy(runner);
+   const auto resident = ResidentKiB();
+   const auto started = std::chrono::steady_clock::now();
+   const auto tokens = runner.PrepareConstraintVocabulary();
+@@ -3122,6 +3170,8 @@ TextGenerationScheduler::Request TextGenerationScheduler::Submit(
+     }
+   }
+   sampling.Validate();
++  auto bound_sampling =
++      WithLanguagePolicy(impl_->runner_pool->runner(), sampling);
+   ValidateStopSequences(metadata.stop_sequences);
+   if (!metadata.stop_sequences.empty() && !impl_->incremental_text_is_exact)
+     throw std::invalid_argument(
+@@ -3172,7 +3222,7 @@ TextGenerationScheduler::Request TextGenerationScheduler::Submit(
+     request->token_limit =
+         std::min(request->token_limit, max_prompt + 1 - request->prompt.size());
+   }
+-  request->sampling = sampling;
++  request->sampling = std::move(bound_sampling);
+   request->external_cancellation = is_cancelled;
+   request->publish_token_pieces = publish_token_pieces;
+   request->publish_prompt_progress =
